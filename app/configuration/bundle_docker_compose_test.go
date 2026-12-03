@@ -312,7 +312,7 @@ func Test_ComposeWithSkipRestart(t *testing.T) {
 
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 	expectedReports = []string{
-		"[WARN] One or more containers in exited state for project project-a. Restart scheduled",
+		"[WARN] Compose project project-a is not in the desired state. Re-applying project",
 		"[INFO] Started compose project project-a",
 	}
 
@@ -361,4 +361,128 @@ func Test_ComposeWithClean(t *testing.T) {
 	exists := strings.Contains(string(output), "project-a")
 
 	assert.False(t, exists)
+}
+
+func newComposeTestConfig(projects ...configuration.Compose) configuration.CommittedConfig {
+	dockerComposeBundle := configuration.DockerComposeBundle{Projects: projects}
+	dockerComposeBundle.Enabled = true
+
+	return configuration.CommittedConfig{
+		Bundles: []string{configuration.BundleDockerCompose},
+		BundleData: configuration.BundleData{
+			DockerCompose: &dockerComposeBundle,
+		},
+	}
+}
+
+// Test_ComposeStateDrift verifies that the running state is compared with the deployed compose file,
+// including services using env_file (see https://github.com/docker/compose/issues/14001).
+func Test_ComposeStateDrift(t *testing.T) {
+	r := runner.New(t)
+
+	const project = "project-drift"
+	defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+	config := newComposeTestConfig(configuration.Compose{
+		Name: project,
+		File: "file:///docker-compose/compose-envfile.yml",
+	})
+
+	reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+	expectedReports := []string{
+		"[INFO] Successfully downloaded file file:///docker-compose/compose-envfile.yml to " + r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project + "/compose.yml",
+		"[INFO] Started compose project " + project,
+	}
+	assert.Equal(t, reports, expectedReports)
+
+	// escaped dollar signs survive resolving the compose file
+	env := r.MustExec("docker", "inspect", "--format", "{{.Config.Env}}", project+"-web-1")
+	assert.True(t, strings.Contains(string(env), "ESCAPED=pa$word"))
+
+	// running state matches the deployed configuration, so nothing should happen
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Empty(t, reports)
+
+	// changing env_file content changes the desired configuration of the web service
+	// the file must be readable by the agent when running unprivileged
+	r.CreateFileWithPerms("/docker-compose/app.env", []byte("DEBUG=2\n"), 0644)
+
+	expectedReports = []string{
+		"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+		"[INFO] Started compose project " + project,
+	}
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Equal(t, reports, expectedReports)
+
+	env = r.MustExec("docker", "inspect", "--format", "{{.Config.Env}}", project+"-web-1")
+	assert.True(t, strings.Contains(string(env), "DEBUG=2"))
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Empty(t, reports)
+
+	// removed containers are re-created
+	r.MustExec("docker", "rm", "--force", project+"-redis-1")
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Equal(t, reports, expectedReports)
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Empty(t, reports)
+
+	// removed replicas are re-created, even if other replicas of the service are running
+	r.MustExec("docker", "rm", "--force", project+"-web-2")
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Equal(t, reports, expectedReports)
+	r.MustExec("docker", "inspect", project+"-web-2")
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Empty(t, reports)
+}
+
+// Test_ComposeLegacyContainers verifies that containers deployed by earlier agent versions (from the downloaded
+// compose file instead of the resolved one) are considered up to date, so upgrading the agent doesn't re-apply them.
+func Test_ComposeLegacyContainers(t *testing.T) {
+	tests := []struct {
+		name string
+		file string
+	}{
+		{
+			name: "without env_file",
+			file: "compose-nobuild.yml",
+		},
+		{
+			name: "with env_file and service references",
+			file: "compose-envfile.yml",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := runner.New(t)
+
+			const project = "project-legacy"
+			defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+			config := newComposeTestConfig(configuration.Compose{
+				Name: project,
+				File: "file:///docker-compose/" + tt.file,
+			})
+
+			reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 2)
+
+			// re-deploy the project from the downloaded compose file, as earlier agent versions did
+			projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
+			r.MustExec("docker", "compose",
+				"--project-name", project,
+				"--project-directory", projectDir+"/context",
+				"--file", projectDir+"/compose.yml",
+				"up", "--remove-orphans", "--wait", "--timeout", "60", "--force-recreate")
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Empty(t, reports)
+		})
+	}
 }

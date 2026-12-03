@@ -131,49 +131,70 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			return err
 		}
 
-		restart := false
-		if runningProject, ok := runningProjects[project.Name]; ok {
-			restart = project.needsRestart(runningProject) && !project.SkipRestart
-		} else {
-			// if project is not running, we should start it
-			restart = !project.SkipRestart
+		// render the compose file into the file that is deployed, and get the desired state from it (see resolve)
+		desired, err := project.resolve(ctx, service)
+		if err != nil {
+			ReportError(ctx, err, "Cannot resolve compose file for project %s", project.Name)
+			return err
 		}
 
-		if restart && !created {
-			ReportWarning(ctx, nil, "One or more containers in exited state for project %s. Restart scheduled", project.Name)
+		drift, err := project.detectDrift(ctx, desired)
+		if err != nil {
+			ReportError(ctx, err, "Cannot determine state of compose project %s", project.Name)
+			return err
 		}
 
-		if created || restart {
-			dockerComposeStart := []string{
-				"docker",
-				"compose",
-				"--project-name",
-				project.Name,
-				"--project-directory",
-				filepath.Join(service.cacheDirectory, DockerComposeDirectory, project.Name, composeContext),
-				"--file",
-				filepath.Join(service.cacheDirectory, DockerComposeDirectory, project.Name, composeFile),
-				"up",
-				"--build",
-				"--remove-orphans",
-				"--wait",
-				"--timeout",
-				dockerComposeTimeout,
-				"--timestamps",
-				"--force-recreate",
-			}
-
-			output, err := utils.RunCommand(ctx, dockerComposeStart)
-			if err != nil {
-				ReportError(ctx, err, "Cannot start compose project %s", project.Name)
-				return err
-			}
-
-			ReportInfo(ctx, output, "Started compose project %s", project.Name)
+		// A changed compose file or context (created) is always applied. Otherwise, the project is only re-applied
+		// when the containers have drifted from the desired state (e.g. changed env_file, stopped or removed containers).
+		if !created && len(drift) == 0 {
+			continue
 		}
+
+		if !created {
+			ReportWarning(ctx, strings.Join(drift, "\n"),
+				"Compose project %s is not in the desired state. Re-applying project", project.Name)
+		}
+
+		output, err := utils.RunCommand(ctx, project.upCommand(service))
+		if err != nil {
+			ReportError(ctx, err, "Cannot start compose project %s", project.Name)
+			return err
+		}
+
+		ReportInfo(ctx, output, "Started compose project %s", project.Name)
 	}
 
 	return nil
+}
+
+// baseCommand returns the docker compose command prefix for the project, using the given compose file
+// (relative to the project directory).
+func (c Compose) baseCommand(service *Service, file string) []string {
+	return []string{
+		"docker",
+		"compose",
+		"--project-name",
+		c.Name,
+		"--project-directory",
+		filepath.Join(c.getProjectDirectory(service), composeContext),
+		"--file",
+		filepath.Join(c.getProjectDirectory(service), file),
+	}
+}
+
+// upCommand returns the command which brings the project into the desired state.
+// It deploys the resolved compose file (see resolve).
+func (c Compose) upCommand(service *Service) []string {
+	return append(c.baseCommand(service, composeResolvedFile),
+		"up",
+		"--build",
+		"--remove-orphans",
+		"--wait",
+		"--timeout",
+		dockerComposeTimeout,
+		"--timestamps",
+		"--force-recreate",
+	)
 }
 
 // SecretsList returns a list of all secrets.
@@ -332,10 +353,6 @@ func (d DockerComposeBundle) clean(
 	}
 
 	return nil
-}
-
-func (c Compose) needsRestart(project projectStatus) bool {
-	return strings.Contains(project.Status, "exited")
 }
 
 func (p projectStatus) remove(ctx context.Context, service *Service, projectName string) ([]byte, error) {
