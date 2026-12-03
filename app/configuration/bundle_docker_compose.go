@@ -52,6 +52,10 @@ type DockerComposeBundle struct {
 
 	// Clean removes all docker compose projects that are not defined in the bundle.
 	Clean bool `json:"clean,omitempty"`
+
+	// KeepVolumes keeps the volumes of projects removed by Clean, so their data is preserved
+	// (e.g. if the project is added again). By default, the volumes are removed with the project.
+	KeepVolumes bool `json:"keep_volumes,omitempty"`
 }
 
 var dockerComposeVersionRE = regexp.MustCompile(`Docker Compose version v?([0-9.]+)`)
@@ -358,7 +362,7 @@ func (d DockerComposeBundle) clean(
 			continue
 		}
 
-		_, err := project.remove(ctx, service, project.Name)
+		_, err := project.remove(ctx, service, project.Name, d.KeepVolumes)
 		if err != nil {
 			return fmt.Errorf("cannot stop compose project %s: %w", project.Name, err)
 		}
@@ -367,7 +371,7 @@ func (d DockerComposeBundle) clean(
 	return nil
 }
 
-func (p projectStatus) remove(ctx context.Context, service *Service, projectName string) ([]byte, error) {
+func (p projectStatus) remove(ctx context.Context, service *Service, projectName string, keepVolumes bool) ([]byte, error) {
 	dockerComposeStop := []string{
 		"docker",
 		"compose",
@@ -375,11 +379,14 @@ func (p projectStatus) remove(ctx context.Context, service *Service, projectName
 		projectName,
 		"down",
 		"--remove-orphans",
-		"--volumes",
 		"--timeout",
 		"60",
 		"--rmi",
 		"all",
+	}
+
+	if !keepVolumes {
+		dockerComposeStop = append(dockerComposeStop, "--volumes")
 	}
 
 	if output, err := utils.RunCommand(ctx, dockerComposeStop); err != nil {
