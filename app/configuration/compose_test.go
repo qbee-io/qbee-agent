@@ -250,7 +250,22 @@ func Test_Compose_upCommand(t *testing.T) {
 		"--project-directory", "/cache/" + DockerComposeDirectory + "/p/context",
 		"--file", "/cache/" + DockerComposeDirectory + "/p/compose.resolved.json",
 	})
+	// force recreate is the default, for backwards compatibility
 	assert.True(t, slices.Contains(cmd, "--force-recreate"))
+
+	c = Compose{Name: "p", Recreate: "force"}
+	assert.True(t, slices.Contains(c.upCommand(service), "--force-recreate"))
+
+	c = Compose{Name: "p", Recreate: "changed"}
+	cmd = c.upCommand(service)
+	assert.False(t, slices.Contains(cmd, "--force-recreate"))
+}
+
+func Test_Compose_validate(t *testing.T) {
+	for _, recreate := range []string{"", "force", "changed"} {
+		assert.NoError(t, Compose{Recreate: recreate}.validate())
+	}
+	assert.NotEmpty(t, Compose{Recreate: "never"}.validate())
 }
 
 const testComposeProject = `{

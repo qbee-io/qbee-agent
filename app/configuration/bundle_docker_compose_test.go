@@ -375,6 +375,10 @@ func newComposeTestConfig(projects ...configuration.Compose) configuration.Commi
 	}
 }
 
+func containerID(r *runner.Runner, name string) string {
+	return strings.TrimSpace(string(r.MustExec("docker", "inspect", "--format", "{{.Id}}", name)))
+}
+
 // Test_ComposeStateDrift verifies that the running state is compared with the deployed compose file,
 // including services using env_file (see https://github.com/docker/compose/issues/14001).
 func Test_ComposeStateDrift(t *testing.T) {
@@ -384,8 +388,9 @@ func Test_ComposeStateDrift(t *testing.T) {
 	defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
 
 	config := newComposeTestConfig(configuration.Compose{
-		Name: project,
-		File: "file:///docker-compose/compose-envfile.yml",
+		Name:     project,
+		File:     "file:///docker-compose/compose-envfile.yml",
+		Recreate: "changed",
 	})
 
 	reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
@@ -403,7 +408,9 @@ func Test_ComposeStateDrift(t *testing.T) {
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 	assert.Empty(t, reports)
 
-	// changing env_file content changes the desired configuration of the web service
+	redisID := containerID(r, project+"-redis-1")
+
+	// changing env_file content changes the desired configuration of the web service only
 	// the file must be readable by the agent when running unprivileged
 	r.CreateFileWithPerms("/docker-compose/app.env", []byte("DEBUG=2\n"), 0644)
 
@@ -417,6 +424,7 @@ func Test_ComposeStateDrift(t *testing.T) {
 
 	env = r.MustExec("docker", "inspect", "--format", "{{.Config.Env}}", project+"-web-1")
 	assert.True(t, strings.Contains(string(env), "DEBUG=2"))
+	assert.Equal(t, containerID(r, project+"-redis-1"), redisID)
 
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 	assert.Empty(t, reports)
@@ -439,6 +447,45 @@ func Test_ComposeStateDrift(t *testing.T) {
 
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 	assert.Empty(t, reports)
+}
+
+func Test_ComposeRecreate(t *testing.T) {
+	r := runner.New(t)
+
+	const project = "project-recreate"
+	defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+	compose := configuration.Compose{
+		Name:       project,
+		File:       "file:///docker-compose/compose-nobuild.yml.template",
+		Parameters: []configuration.TemplateParameter{{Key: "param1", Value: "value1"}},
+		Recreate:   "changed",
+	}
+
+	reports, _ := configuration.ExecuteTestConfigInDocker(r, newComposeTestConfig(compose))
+	assert.Length(t, reports, 2)
+
+	webID := containerID(r, project+"-web-1")
+	redisID := containerID(r, project+"-redis-1")
+
+	// with recreate policy "changed", only services with changed configuration are recreated
+	compose.Parameters[0].Value = "value2"
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, newComposeTestConfig(compose))
+	assert.Length(t, reports, 2)
+
+	assert.NotEqual(t, containerID(r, project+"-web-1"), webID)
+	assert.Equal(t, containerID(r, project+"-redis-1"), redisID)
+
+	webID = containerID(r, project+"-web-1")
+
+	// with the default recreate policy ("force"), all services are recreated when the project is applied
+	compose.Parameters[0].Value = "value3"
+	compose.Recreate = ""
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, newComposeTestConfig(compose))
+	assert.Length(t, reports, 2)
+
+	assert.NotEqual(t, containerID(r, project+"-web-1"), webID)
+	assert.NotEqual(t, containerID(r, project+"-redis-1"), redisID)
 }
 
 // Test_ComposeLegacyContainers verifies that containers deployed by earlier agent versions (from the downloaded
