@@ -533,3 +533,34 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 		})
 	}
 }
+
+func Test_ComposeWithParameterizedProject(t *testing.T) {
+	r := runner.New(t)
+
+	const project = "project-param"
+	defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+	config := newComposeTestConfig(configuration.Compose{
+		Name: "$(project_name)",
+		File: "file:///docker-compose/$(compose_file)",
+	})
+
+	config.Bundles = append([]string{configuration.BundleParameters}, config.Bundles...)
+	config.BundleData.Parameters = &configuration.ParametersBundle{
+		Metadata: configuration.Metadata{Enabled: true},
+		Parameters: []configuration.Parameter{
+			{Key: "project_name", Value: project},
+			{Key: "compose_file", Value: "compose-nobuild.yml"},
+		},
+	}
+
+	reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+	expectedReports := []string{
+		"[INFO] Successfully downloaded file file:///docker-compose/compose-nobuild.yml to " + r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project + "/compose.yml",
+		"[INFO] Started compose project " + project,
+	}
+	assert.Equal(t, reports, expectedReports)
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Empty(t, reports)
+}
