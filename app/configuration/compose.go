@@ -92,6 +92,9 @@ const composeStateFile = "compose.state.json"
 // compose v2.22.0 - v5.4.x (docker/compose#14001), and docker compose changes the configuration of many services
 // before calculating the label (e.g. references to other services, image volumes, providers, models). Comparing
 // the labels with themselves only relies on a container's labels not changing while the container exists.
+//
+// Projects without a recorded state are handled by compareWithoutDeployedState: containers deployed by earlier
+// versions of the agent are adopted, other projects are re-applied.
 
 // resolve renders the downloaded compose file into composeResolvedFile and returns the checksum of the result.
 //
@@ -232,6 +235,7 @@ const (
 	composeServiceLabel    = "com.docker.compose.service"
 	composeConfigHashLabel = "com.docker.compose.config-hash"
 	composeOneOffLabel     = "com.docker.compose.oneoff"
+	composeConfigFiles     = "com.docker.compose.project.config_files"
 )
 
 // composeContainer is a container belonging to a compose project.
@@ -240,8 +244,12 @@ type composeContainer struct {
 	Service    string
 	ConfigHash string
 	OneOff     bool
-	State      string
-	Status     string
+
+	// ConfigFiles are the compose files the container was deployed from (comma separated).
+	ConfigFiles string
+
+	State  string
+	Status string
 }
 
 // composeContainerFormat is the docker ps format used to list compose containers (tab separated fields).
@@ -250,6 +258,7 @@ var composeContainerFormat = strings.Join([]string{
 	fmt.Sprintf(`{{.Label "%s"}}`, composeServiceLabel),
 	fmt.Sprintf(`{{.Label "%s"}}`, composeConfigHashLabel),
 	fmt.Sprintf(`{{.Label "%s"}}`, composeOneOffLabel),
+	fmt.Sprintf(`{{.Label "%s"}}`, composeConfigFiles),
 	"{{.State}}",
 	"{{.Status}}",
 }, "\t")
@@ -285,17 +294,18 @@ func parseComposeContainers(output string) ([]composeContainer, error) {
 		}
 
 		fields := strings.Split(line, "\t")
-		if len(fields) != 6 {
+		if len(fields) != 7 {
 			return nil, fmt.Errorf("unexpected container listing output: %q", line)
 		}
 
 		containers = append(containers, composeContainer{
-			Name:       fields[0],
-			Service:    fields[1],
-			ConfigHash: fields[2],
-			OneOff:     strings.EqualFold(fields[3], "true"),
-			State:      strings.ToLower(fields[4]),
-			Status:     fields[5],
+			Name:        fields[0],
+			Service:     fields[1],
+			ConfigHash:  fields[2],
+			OneOff:      strings.EqualFold(fields[3], "true"),
+			ConfigFiles: fields[4],
+			State:       strings.ToLower(fields[5]),
+			Status:      fields[6],
 		})
 	}
 
@@ -316,24 +326,61 @@ func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChec
 	}
 
 	if deployed == nil {
-		if !slices.ContainsFunc(containers, func(container composeContainer) bool { return !container.OneOff }) {
-			// missing containers are not created with SkipRestart, just like stopped containers are not restarted
-			if c.SkipRestart {
-				return []string{}, nil
-			}
-
-			return []string{"project is not deployed"}, nil
-		}
-
-		// Projects deployed by earlier versions of the agent have no recorded state. Their containers are adopted
-		// as they are, so that upgrading the agent doesn't re-apply all projects.
-		deployed = newComposeDeployedState(resolvedChecksum, containers)
-		if err := c.saveDeployedState(service, deployed); err != nil {
-			return nil, err
-		}
+		return c.compareWithoutDeployedState(service, resolvedChecksum, containers)
 	}
 
 	return c.compareState(resolvedChecksum, deployed, containers), nil
+}
+
+// compareWithoutDeployedState handles a project without a recorded state, which is either deployed by an earlier
+// version of the agent, not deployed at all, or its recorded state was lost (e.g. a power loss before the state file
+// was written to disk). It returns a human-readable list of differences, like compareState.
+func (c Compose) compareWithoutDeployedState(
+	service *Service,
+	resolvedChecksum string,
+	containers []composeContainer,
+) ([]string, error) {
+	deployedContainers := slices.DeleteFunc(slices.Clone(containers), func(container composeContainer) bool {
+		return container.OneOff
+	})
+
+	if len(deployedContainers) == 0 {
+		// missing containers are not created with SkipRestart, just like stopped containers are not restarted
+		if c.SkipRestart {
+			return []string{}, nil
+		}
+
+		return []string{"project is not deployed"}, nil
+	}
+
+	// Containers deployed by this version of the agent (from the resolved compose file) can't be trusted without a
+	// recorded state, as the deployment may not have completed.
+	if !c.deployedByEarlierAgent(service, deployedContainers) {
+		return []string{"no deployed state is recorded for the project"}, nil
+	}
+
+	// Earlier versions of the agent didn't record the deployed state. Their containers are adopted as they are, so
+	// that upgrading the agent doesn't re-apply all projects. They are still checked for their state (e.g. stopped).
+	deployed := newComposeDeployedState(resolvedChecksum, containers)
+	if err := c.saveDeployedState(service, deployed); err != nil {
+		return nil, err
+	}
+
+	return c.compareState(resolvedChecksum, deployed, containers), nil
+}
+
+// deployedByEarlierAgent returns whether all containers were deployed from the downloaded compose file, as
+// earlier versions of the agent did, instead of from the resolved compose file.
+func (c Compose) deployedByEarlierAgent(service *Service, containers []composeContainer) bool {
+	downloadedFile := filepath.Join(c.getProjectDirectory(service), composeFile)
+
+	for _, container := range containers {
+		if container.ConfigFiles != downloadedFile {
+			return false
+		}
+	}
+
+	return true
 }
 
 // compareState returns a human-readable list of differences between the deployed state and the containers.
