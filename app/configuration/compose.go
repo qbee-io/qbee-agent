@@ -3,8 +3,12 @@ package configuration
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -47,68 +51,40 @@ const composeResolvedFile = "compose.resolved.json"
 const composeContext = "context"
 const dockerComposeTimeout = "60"
 
+const composeStateFile = "compose.state.json"
+
 // Detecting drift
 //
-// A compose project is re-applied when the containers in the system don't match the compose file. This is
-// determined in three steps:
+// After deploying a project, the agent records the state docker compose deployed it in (composeDeployedState):
+// the checksum of the resolved compose file it was deployed from, and the containers of each service with their
+// config hash labels (com.docker.compose.config-hash). On later runs, the project is re-applied when:
+//   - the resolved compose file changed, e.g. a changed env_file or variable (see resolve)
+//   - a container has a different config hash label, i.e. it was recreated with a different configuration
+//     outside the agent
+//   - a container belongs to a service that wasn't deployed (orphan)
+//   - a service has a different number of containers, e.g. a container was removed
+//   - a container is not running
 //
-//  1. resolve renders the compose file with `docker compose config` and derives the desired state of each
-//     service: its config hash, its number of containers and whether its config hash can be compared.
-//  2. listContainers lists the containers of the project, using the labels docker compose sets on them.
-//  3. compareState compares the two.
-//
-// docker compose labels every container with the config hash of its service (com.docker.compose.config-hash),
-// which is the same hash `docker compose config --hash` prints. Comparing these is how docker compose itself
-// decides whether to recreate a container, so we can rely on it with these exceptions, all handled below:
-//   - `config --hash` ignores env_file on docker compose v2.22.0 - v5.4.x (docker/compose#14001).
-//   - for some services docker compose rewrites the configuration before labeling the container, so the label
-//     can't be reproduced with `config --hash` (see composeService.configHashComparable).
-//   - services with a provider are managed by a provider plugin instead of as containers, so their number of
-//     containers can't be checked.
+// The config hash labels are compared with the labels docker compose set when deploying the project, rather than
+// with `docker compose config --hash`, as that hash can't be reproduced reliably: it ignores env_file on docker
+// compose v2.22.0 - v5.4.x (docker/compose#14001), and docker compose changes the configuration of many services
+// before calculating the label (e.g. references to other services, image volumes, providers, models). Comparing
+// the labels with themselves only relies on a container's labels not changing while the container exists.
 
-// composeServiceState is the desired state of a compose service.
-type composeServiceState struct {
-	// configHash is the expected value of the com.docker.compose.config-hash label of the service's containers.
-	configHash string
-
-	// replicas is the number of containers the service should have.
-	replicas int
-
-	// compareReplicas is false when the number of containers can't be compared with replicas
-	// (see composeService.managedByProvider).
-	compareReplicas bool
-
-	// compareConfigHash is false when configHash can't be compared with the containers' label
-	// (see composeService.configHashComparable).
-	compareConfigHash bool
-}
-
-// composeDesiredState is the desired state of a compose project, by service name.
-type composeDesiredState map[string]composeServiceState
-
-// resolve renders the downloaded compose file into composeResolvedFile and returns the desired state of the project.
+// resolve renders the downloaded compose file into composeResolvedFile and returns the checksum of the result.
 //
 // composeResolvedFile is the file deployed by upCommand. It's the output of `docker compose config`, which has
-// variables interpolated and env_file contents merged into the service environment. Deploying and hashing this
-// file instead of the downloaded one works around docker/compose#14001: as the env_file contents are part of the
-// file, a change to them changes the config hash, regardless of the docker compose version.
-func (c Compose) resolve(ctx context.Context, service *Service) (composeDesiredState, error) {
+// variables interpolated and env_file contents merged into the service environment. A change to any of these
+// therefore changes the checksum, even if the downloaded compose file didn't change.
+func (c Compose) resolve(ctx context.Context, service *Service) (string, error) {
 	resolved, err := c.writeResolvedFile(ctx, service)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
-	services, err := parseComposeProject(resolved)
-	if err != nil {
-		return nil, err
-	}
+	checksum := sha256.Sum256(resolved)
 
-	configHashes, err := c.configHashes(ctx, service)
-	if err != nil {
-		return nil, err
-	}
-
-	return newComposeDesiredState(services, configHashes)
+	return hex.EncodeToString(checksum[:]), nil
 }
 
 // writeResolvedFile writes the output of `docker compose config` for the downloaded compose file to
@@ -137,158 +113,95 @@ func (c Compose) writeResolvedFile(ctx context.Context, service *Service) ([]byt
 	return resolved, nil
 }
 
-// configHashes returns the docker compose config hash of each service in composeResolvedFile.
-func (c Compose) configHashes(ctx context.Context, service *Service) (map[string]string, error) {
-	cmd := append(c.baseCommand(service, composeResolvedFile), "config", "--hash", "*")
+// composeDeployedState is the state of a compose project after it was deployed by the agent.
+type composeDeployedState struct {
+	// ResolvedChecksum is the checksum of the resolved compose file the project was deployed from (see resolve).
+	// It's empty while a deployment is in progress, so that a failed deployment is retried.
+	ResolvedChecksum string `json:"resolved_checksum"`
 
-	output, err := utils.RunCommand(ctx, cmd)
+	// Services contains the deployed containers of each service. Services without containers are not included.
+	Services map[string]composeDeployedService `json:"services"`
+}
+
+// composeDeployedService contains the deployed containers of a compose service.
+type composeDeployedService struct {
+	// ConfigHashes contains the distinct config hash labels of the containers (usually one).
+	ConfigHashes []string `json:"config_hashes"`
+
+	// Containers is the number of containers.
+	Containers int `json:"containers"`
+}
+
+// newComposeDeployedState returns the deployed state of a project with the given containers.
+func newComposeDeployedState(resolvedChecksum string, containers []composeContainer) *composeDeployedState {
+	state := &composeDeployedState{
+		ResolvedChecksum: resolvedChecksum,
+		Services:         make(map[string]composeDeployedService),
+	}
+
+	for _, container := range containers {
+		// containers started with `docker compose run` are not part of the deployed project
+		if container.OneOff {
+			continue
+		}
+
+		deployedService := state.Services[container.Service]
+		deployedService.Containers++
+
+		if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
+			deployedService.ConfigHashes = append(deployedService.ConfigHashes, container.ConfigHash)
+			slices.Sort(deployedService.ConfigHashes)
+		}
+
+		state.Services[container.Service] = deployedService
+	}
+
+	return state
+}
+
+// deployedStatePath returns the path of the file the deployed state of the project is recorded in.
+func (c Compose) deployedStatePath(service *Service) string {
+	return filepath.Join(c.getProjectDirectory(service), composeStateFile)
+}
+
+// loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
+// wasn't deployed by this version of the agent). A state which can't be parsed is returned as an empty state, so
+// that the project is re-applied.
+func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) {
+	data, err := os.ReadFile(c.deployedStatePath(service))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	return parseComposeConfigHashes(string(output))
+	state := new(composeDeployedState)
+	if err := json.Unmarshal(data, state); err != nil {
+		return &composeDeployedState{}, nil
+	}
+
+	return state, nil
 }
 
-// parseComposeConfigHashes parses output of `docker compose config --hash` (one "<service> <hash>" per line).
-func parseComposeConfigHashes(output string) (map[string]string, error) {
-	hashes := make(map[string]string)
-
-	for line := range strings.SplitSeq(output, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			return nil, fmt.Errorf("unexpected config hash output: %q", line)
-		}
-
-		hashes[fields[0]] = fields[1]
+// saveDeployedState records the deployed state of the project.
+func (c Compose) saveDeployedState(service *Service, state *composeDeployedState) error {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
 	}
 
-	return hashes, nil
+	return writeFileAnchored(c.deployedStatePath(service), data, 0700, 0600)
 }
 
-// composeProject is the part of a resolved (JSON) compose project needed to determine its desired state.
-type composeProject struct {
-	Services map[string]composeService `json:"services"`
-}
-
-// composeService is the part of a resolved (JSON) compose service needed to determine its desired state.
-type composeService struct {
-	NetworkMode string   `json:"network_mode"`
-	Ipc         string   `json:"ipc"`
-	Pid         string   `json:"pid"`
-	VolumesFrom []string `json:"volumes_from"`
-	Scale       *int     `json:"scale"`
-	Deploy      *struct {
-		Replicas *int `json:"replicas"`
-	} `json:"deploy"`
-	Volumes []struct {
-		Type string `json:"type"`
-	} `json:"volumes"`
-	DependsOn    map[string]json.RawMessage `json:"depends_on"`
-	Provider     json.RawMessage            `json:"provider"`
-	UseAPISocket bool                       `json:"use_api_socket"`
-	Models       map[string]json.RawMessage `json:"models"`
-}
-
-// replicas returns the number of containers the service should have (deploy.replicas or scale, default 1).
-func (s composeService) replicas() int {
-	switch {
-	case s.Deploy != nil && s.Deploy.Replicas != nil:
-		return *s.Deploy.Replicas
-	case s.Scale != nil:
-		return *s.Scale
-	default:
-		return 1
-	}
-}
-
-// managedByProvider returns whether the service is managed by a provider plugin (provider: type: <plugin>).
-// Such services don't run as regular containers.
-func (s composeService) managedByProvider() bool {
-	return len(s.Provider) > 0 && string(s.Provider) != "null"
-}
-
-// configHashComparable returns whether the config hash on the service's containers can be compared with
-// `config --hash`. services contains all services of the project.
-//
-// When creating a container, docker compose rewrites some fields before calculating the config hash it labels
-// the container with, so the label doesn't match `config --hash` for services which:
-//   - set network_mode, ipc or pid to service:<name> (replaced with container:<ID of the referenced container>)
-//   - use volumes_from: references to services are replaced with the ID of the referenced container, and
-//     container:<name>[:mode] is replaced with <name>
-//   - mount an image volume (type: image): the source is replaced with the image ID (docker compose < v5.5),
-//     or with the image name of the referenced service
-//   - depend on a service managed by a provider: variables published by the provider are added to the
-//     environment
-//   - are managed by a provider: the containers, if any, are created by the provider plugin
-//   - set use_api_socket: the docker socket is mounted and, if the user running docker compose has registry
-//     credentials, DOCKER_CONFIG and a config file with the credentials are added
-//   - use models: the model name and endpoint (from Docker Model Runner) are added to the environment
-func (s composeService) configHashComparable(services map[string]composeService) bool {
-	if s.managedByProvider() {
-		return false
+// recordDeployedState records the current containers of the project as its deployed state.
+func (c Compose) recordDeployedState(ctx context.Context, service *Service, resolvedChecksum string) error {
+	containers, err := c.listContainers(ctx)
+	if err != nil {
+		return err
 	}
 
-	for _, mode := range []string{s.NetworkMode, s.Ipc, s.Pid} {
-		if strings.HasPrefix(mode, "service:") {
-			return false
-		}
-	}
-
-	if len(s.VolumesFrom) > 0 || s.UseAPISocket || len(s.Models) > 0 {
-		return false
-	}
-
-	for _, volume := range s.Volumes {
-		if volume.Type == "image" {
-			return false
-		}
-	}
-
-	for dependency := range s.DependsOn {
-		if services[dependency].managedByProvider() {
-			return false
-		}
-	}
-
-	return true
-}
-
-// parseComposeProject returns the services of a resolved (JSON) compose project.
-func parseComposeProject(resolved []byte) (map[string]composeService, error) {
-	var project composeProject
-	if err := json.Unmarshal(resolved, &project); err != nil {
-		return nil, fmt.Errorf("cannot parse compose configuration: %w", err)
-	}
-
-	return project.Services, nil
-}
-
-// newComposeDesiredState combines the services of a project with their config hashes.
-func newComposeDesiredState(services map[string]composeService, configHashes map[string]string) (
-	composeDesiredState, error) {
-	desired := make(composeDesiredState, len(services))
-
-	for name, service := range services {
-		configHash, ok := configHashes[name]
-		if !ok {
-			// without a hash the service's containers would be reported as outdated on every run
-			return nil, fmt.Errorf("no config hash for service %s", name)
-		}
-
-		desired[name] = composeServiceState{
-			configHash:        configHash,
-			replicas:          service.replicas(),
-			compareReplicas:   !service.managedByProvider(),
-			compareConfigHash: service.configHashComparable(services),
-		}
-	}
-
-	return desired, nil
+	return c.saveDeployedState(service, newComposeDeployedState(resolvedChecksum, containers))
 }
 
 // Labels set by docker compose on containers it manages (all present since docker compose v2.0.0).
@@ -367,20 +280,56 @@ func parseComposeContainers(output string) ([]composeContainer, error) {
 	return containers, nil
 }
 
-// detectDrift compares the desired state of the project with the containers present in the system.
-// It returns a human-readable list of differences, which is empty when the project is in the desired state.
-func (c Compose) detectDrift(ctx context.Context, desired composeDesiredState) ([]string, error) {
+// detectDrift compares the recorded state of the project with the containers present in the system.
+// It returns a human-readable list of differences, which is empty when the project is in the deployed state.
+func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChecksum string) ([]string, error) {
 	containers, err := c.listContainers(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return c.compareState(desired, containers), nil
+	deployed, err := c.loadDeployedState(service)
+	if err != nil {
+		return nil, err
+	}
+
+	if deployed == nil {
+		if !slices.ContainsFunc(containers, func(container composeContainer) bool { return !container.OneOff }) {
+			// missing containers are not created with SkipRestart, just like stopped containers are not restarted
+			if c.SkipRestart {
+				return []string{}, nil
+			}
+
+			return []string{"project is not deployed"}, nil
+		}
+
+		// Projects deployed by earlier versions of the agent have no recorded state. Their containers are adopted
+		// as they are, so that upgrading the agent doesn't re-apply all projects.
+		deployed = newComposeDeployedState(resolvedChecksum, containers)
+		if err := c.saveDeployedState(service, deployed); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.compareState(resolvedChecksum, deployed, containers), nil
 }
 
-// compareState returns a human-readable list of differences between the desired state and the containers.
-func (c Compose) compareState(desired composeDesiredState, containers []composeContainer) []string {
+// compareState returns a human-readable list of differences between the deployed state and the containers.
+func (c Compose) compareState(
+	resolvedChecksum string,
+	deployed *composeDeployedState,
+	containers []composeContainer,
+) []string {
 	drift := make([]string, 0)
+
+	switch deployed.ResolvedChecksum {
+	case resolvedChecksum:
+	case "":
+		drift = append(drift, "the last deployment of the project didn't complete")
+	default:
+		drift = append(drift, "compose configuration changed since the project was deployed")
+	}
+
 	containerCount := make(map[string]int)
 
 	for _, container := range containers {
@@ -391,7 +340,7 @@ func (c Compose) compareState(desired composeDesiredState, containers []composeC
 
 		containerCount[container.Service]++
 
-		if difference := c.compareContainer(desired, container); difference != "" {
+		if difference := c.compareContainer(deployed, container); difference != "" {
 			drift = append(drift, difference)
 		}
 	}
@@ -401,32 +350,27 @@ func (c Compose) compareState(desired composeDesiredState, containers []composeC
 		return drift
 	}
 
-	// detects containers that were removed, as well as changed replicas
-	for _, serviceName := range slices.Sorted(maps.Keys(desired)) {
-		serviceState := desired[serviceName]
-		if !serviceState.compareReplicas {
-			continue
-		}
-
-		count, replicas := containerCount[serviceName], serviceState.replicas
-		if count != replicas {
-			drift = append(drift, fmt.Sprintf("service %s has %d of %d containers", serviceName, count, replicas))
+	// detects removed containers
+	for _, serviceName := range slices.Sorted(maps.Keys(deployed.Services)) {
+		count, deployedCount := containerCount[serviceName], deployed.Services[serviceName].Containers
+		if count != deployedCount {
+			drift = append(drift, fmt.Sprintf("service %s has %d of %d containers", serviceName, count, deployedCount))
 		}
 	}
 
 	return drift
 }
 
-// compareContainer returns how the container differs from the desired state, or an empty string if it doesn't.
-func (c Compose) compareContainer(desired composeDesiredState, container composeContainer) string {
-	serviceState, ok := desired[container.Service]
+// compareContainer returns how the container differs from the deployed state, or an empty string if it doesn't.
+func (c Compose) compareContainer(deployed *composeDeployedState, container composeContainer) string {
+	deployedService, ok := deployed.Services[container.Service]
 	if !ok {
-		// the service was removed from the compose file (orphan)
-		return fmt.Sprintf("container %s belongs to service %s, which is not defined", container.Name, container.Service)
+		return fmt.Sprintf("container %s belongs to service %s, which was not deployed", container.Name, container.Service)
 	}
 
-	if serviceState.compareConfigHash && container.ConfigHash != serviceState.configHash {
-		return fmt.Sprintf("container %s has outdated configuration for service %s", container.Name, container.Service)
+	if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
+		return fmt.Sprintf("container %s of service %s has a different configuration than deployed",
+			container.Name, container.Service)
 	}
 
 	// configuration drift is corrected, but containers are left in the state they are in
