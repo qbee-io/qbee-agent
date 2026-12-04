@@ -149,7 +149,12 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 				"Compose project %s is not in the desired state. Re-applying project", project.Name)
 		}
 
-		// until the deployment completes, an empty state is recorded, so that a failed deployment is retried
+		// Record an empty state until the deployment completes, so that a recorded state always means the
+		// last deployment succeeded. Usually the previous state would also detect a failed deployment (its
+		// checksum or containers no longer match), but not when there is no previous state:
+		//  - after an agent upgrade, the containers deployed by the earlier agent would be adopted with
+		//    the new checksum, and the changed configuration would never be applied
+		//  - with skip_restart, a project without containers is not seen as drift, and would never be deployed
 		if err := project.saveDeployedState(service, &composeDeployedState{}); err != nil {
 			ReportError(ctx, err, "Cannot record state of compose project %s", project.Name)
 			return err
