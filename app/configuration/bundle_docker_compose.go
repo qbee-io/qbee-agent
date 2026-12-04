@@ -142,21 +142,21 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			return err
 		}
 
-		// render the compose file into the file that is deployed, and get the desired state from it (see resolve)
-		desired, err := project.resolve(ctx, service)
+		// render the compose file into the file that is deployed (see resolve)
+		resolvedChecksum, err := project.resolve(ctx, service)
 		if err != nil {
 			ReportError(ctx, err, "Cannot resolve compose file for project %s", project.Name)
 			return err
 		}
 
-		drift, err := project.detectDrift(ctx, desired)
+		drift, err := project.detectDrift(ctx, service, resolvedChecksum)
 		if err != nil {
 			ReportError(ctx, err, "Cannot determine state of compose project %s", project.Name)
 			return err
 		}
 
 		// A changed compose file or context (created) is always applied. Otherwise, the project is only re-applied
-		// when the containers have drifted from the desired state (e.g. changed env_file, stopped or removed containers).
+		// when it has drifted from the deployed state (e.g. changed env_file, stopped or removed containers).
 		if !created && len(drift) == 0 {
 			continue
 		}
@@ -166,6 +166,12 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 				"Compose project %s is not in the desired state. Re-applying project", project.Name)
 		}
 
+		// until the deployment completes, an empty state is recorded, so that a failed deployment is retried
+		if err := project.saveDeployedState(service, &composeDeployedState{}); err != nil {
+			ReportError(ctx, err, "Cannot record state of compose project %s", project.Name)
+			return err
+		}
+
 		output, err := utils.RunCommand(ctx, project.upCommand(service))
 		if err != nil {
 			ReportError(ctx, err, "Cannot start compose project %s", project.Name)
@@ -173,6 +179,11 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 		}
 
 		ReportInfo(ctx, output, "Started compose project %s", project.Name)
+
+		if err := project.recordDeployedState(ctx, service, resolvedChecksum); err != nil {
+			ReportError(ctx, err, "Cannot record state of compose project %s", project.Name)
+			return err
+		}
 	}
 
 	return nil

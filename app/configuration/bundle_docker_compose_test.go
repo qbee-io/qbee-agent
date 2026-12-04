@@ -601,7 +601,8 @@ func testComposeRecreate(t *testing.T, composeVersion string) {
 }
 
 // Test_ComposeLegacyContainers verifies that containers deployed by earlier agent versions (from the downloaded
-// compose file instead of the resolved one) are considered up to date, so upgrading the agent doesn't re-apply them.
+// compose file, without a recorded state) are adopted, so upgrading the agent doesn't re-apply them, and that drift
+// is detected after they are adopted.
 func Test_ComposeLegacyContainers(t *testing.T) {
 	tests := []struct {
 		name string
@@ -634,13 +635,27 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 				reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Length(t, reports, 2)
 
-				// re-deploy the project from the downloaded compose file, as earlier agent versions did
+				// re-deploy the project from the downloaded compose file without a recorded state,
+				// as earlier agent versions did
 				projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
+				r.MustExec("rm", projectDir+"/compose.state.json")
 				r.MustExec("docker", "compose",
 					"--project-name", project,
 					"--project-directory", projectDir+"/context",
 					"--file", projectDir+"/compose.yml",
 					"up", "--remove-orphans", "--wait", "--timeout", "60", "--force-recreate")
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Empty(t, reports)
+
+				// the adopted containers are checked for drift
+				r.MustExec("docker", "rm", "--force", project+"-redis-1")
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Equal(t, reports, []string{
+					"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+					"[INFO] Started compose project " + project,
+				})
 
 				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Empty(t, reports)
