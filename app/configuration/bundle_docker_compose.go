@@ -145,19 +145,19 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			return err
 		}
 
-		drift, err := project.detectDrift(ctx, service, resolvedChecksum)
-		if err != nil {
-			ReportError(ctx, err, "Cannot determine state of compose project %s", project.Name)
-			return err
-		}
-
 		// A changed compose file or context (created) is always applied. Otherwise, the project is only re-applied
 		// when it has drifted from the deployed state (e.g. changed env_file, stopped or removed containers).
-		if !created && len(drift) == 0 {
-			continue
-		}
-
 		if !created {
+			drift, err := project.detectDrift(ctx, service, resolvedChecksum)
+			if err != nil {
+				ReportError(ctx, err, "Cannot determine state of compose project %s", project.Name)
+				return err
+			}
+
+			if len(drift) == 0 {
+				continue
+			}
+
 			ReportWarning(ctx, strings.Join(drift, "\n"),
 				"Compose project %s is not in the desired state. Re-applying project", project.Name)
 		}

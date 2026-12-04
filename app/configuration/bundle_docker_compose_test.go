@@ -583,12 +583,27 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 					File: "file:///docker-compose/" + tt.file,
 				})
 
+				reapplied := []string{
+					"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+					"[INFO] Started compose project " + project,
+				}
+
 				reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Length(t, reports, 2)
 
+				// containers deployed by this agent version are not adopted when the recorded state is lost
+				// (e.g. a power loss before it was written to disk), the project is re-applied instead
+				projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
+				r.MustExec("rm", projectDir+"/compose.state.json")
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Equal(t, reports, reapplied)
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Empty(t, reports)
+
 				// re-deploy the project from the downloaded compose file without a recorded state,
 				// as earlier agent versions did
-				projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
 				r.MustExec("rm", projectDir+"/compose.state.json")
 				r.MustExec("docker", "compose",
 					"--project-name", project,
@@ -603,10 +618,7 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 				r.MustExec("docker", "rm", "--force", project+"-redis-1")
 
 				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
-				assert.Equal(t, reports, []string{
-					"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
-					"[INFO] Started compose project " + project,
-				})
+				assert.Equal(t, reports, reapplied)
 
 				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Empty(t, reports)
