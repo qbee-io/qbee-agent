@@ -26,16 +26,19 @@ import (
 )
 
 func Test_parseComposeContainers(t *testing.T) {
-	output := "p-web-1\tweb\tabc\tFalse\trunning\tUp 2 minutes\n" +
-		"p-redis-1\tredis\tdef\tFalse\texited\tExited (137) 1 second ago\n" +
-		"p-web-run-1\tweb\tabc\tTrue\texited\tExited (0) 1 minute ago\n"
+	output := "p-web-1\tweb\tabc\tFalse\t/p/compose.resolved.json\trunning\tUp 2 minutes\n" +
+		"p-redis-1\tredis\tdef\tFalse\t/p/compose.resolved.json\texited\tExited (137) 1 second ago\n" +
+		"p-web-run-1\tweb\tabc\tTrue\t/p/compose.resolved.json\texited\tExited (0) 1 minute ago\n"
 
 	containers, err := parseComposeContainers(output)
 	assert.NoError(t, err)
 	assert.Equal(t, containers, []composeContainer{
-		{Name: "p-web-1", Service: "web", ConfigHash: "abc", State: "running", Status: "Up 2 minutes"},
-		{Name: "p-redis-1", Service: "redis", ConfigHash: "def", State: "exited", Status: "Exited (137) 1 second ago"},
-		{Name: "p-web-run-1", Service: "web", ConfigHash: "abc", OneOff: true, State: "exited", Status: "Exited (0) 1 minute ago"},
+		{Name: "p-web-1", Service: "web", ConfigHash: "abc", ConfigFiles: "/p/compose.resolved.json",
+			State: "running", Status: "Up 2 minutes"},
+		{Name: "p-redis-1", Service: "redis", ConfigHash: "def", ConfigFiles: "/p/compose.resolved.json",
+			State: "exited", Status: "Exited (137) 1 second ago"},
+		{Name: "p-web-run-1", Service: "web", ConfigHash: "abc", OneOff: true, ConfigFiles: "/p/compose.resolved.json",
+			State: "exited", Status: "Exited (0) 1 minute ago"},
 	})
 
 	containers, err = parseComposeContainers("")
@@ -96,6 +99,118 @@ func Test_Compose_deployedState(t *testing.T) {
 	state, err = c.loadDeployedState(service)
 	assert.NoError(t, err)
 	assert.Equal(t, state, &composeDeployedState{})
+}
+
+func Test_Compose_compareWithoutDeployedState(t *testing.T) {
+	const checksum = "sum"
+
+	container := func(name, svc, file, state string) composeContainer {
+		return composeContainer{
+			Name: name, Service: svc, ConfigHash: "hash-" + svc, ConfigFiles: file, State: state, Status: state,
+		}
+	}
+
+	tests := []struct {
+		name        string
+		skipRestart bool
+		// containers are deployed from the downloaded (legacy) or resolved compose file (see file below)
+		containers []func(projectDir string) composeContainer
+		expected   []string
+		adopted    bool
+	}{
+		{
+			name:     "not deployed",
+			expected: []string{"project is not deployed"},
+		},
+		{
+			name:        "not deployed with skip restart",
+			skipRestart: true,
+			expected:    []string{},
+		},
+		{
+			name: "only one-off containers",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer {
+					c := container("p-web-run-1", "web", dir+"/compose.yml", "exited")
+					c.OneOff = true
+					return c
+				},
+			},
+			expected: []string{"project is not deployed"},
+		},
+		{
+			name: "deployed by an earlier agent",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
+				func(dir string) composeContainer {
+					return container("p-redis-1", "redis", dir+"/compose.yml", "running")
+				},
+			},
+			expected: []string{},
+			adopted:  true,
+		},
+		{
+			name: "deployed by an earlier agent with a stopped container",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "exited") },
+			},
+			expected: []string{"container p-web-1 is not running (exited)"},
+			adopted:  true,
+		},
+		{
+			name: "deployed by this agent, state lost",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer {
+					return container("p-web-1", "web", dir+"/compose.resolved.json", "running")
+				},
+			},
+			expected: []string{"no deployed state is recorded for the project"},
+		},
+		{
+			name: "partially deployed by this agent",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
+				func(dir string) composeContainer {
+					return container("p-redis-1", "redis", dir+"/compose.resolved.json", "running")
+				},
+			},
+			expected: []string{"no deployed state is recorded for the project"},
+		},
+		{
+			name: "deployed from another compose file",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer {
+					return container("p-web-1", "web", "/elsewhere/compose.yml", "running")
+				},
+			},
+			expected: []string{"no deployed state is recorded for the project"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := &Service{cacheDirectory: t.TempDir()}
+			c := Compose{Name: "p", SkipRestart: tt.skipRestart}
+
+			containers := make([]composeContainer, 0, len(tt.containers))
+			for _, newContainer := range tt.containers {
+				containers = append(containers, newContainer(c.getProjectDirectory(service)))
+			}
+
+			drift, err := c.compareWithoutDeployedState(service, checksum, containers)
+			assert.NoError(t, err)
+			assert.Equal(t, drift, tt.expected)
+
+			state, err := c.loadDeployedState(service)
+			assert.NoError(t, err)
+
+			if tt.adopted {
+				assert.Equal(t, state, newComposeDeployedState(checksum, containers))
+			} else {
+				assert.True(t, state == nil)
+			}
+		})
+	}
 }
 
 func Test_Compose_compareState(t *testing.T) {
