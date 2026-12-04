@@ -81,10 +81,12 @@ func (c Compose) validate() error {
 //
 // docker compose labels every container with the config hash of its service (com.docker.compose.config-hash),
 // which is the same hash `docker compose config --hash` prints. Comparing these is how docker compose itself
-// decides whether to recreate a container, so we can rely on it with two exceptions, both handled below:
+// decides whether to recreate a container, so we can rely on it with these exceptions, all handled below:
 //   - `config --hash` ignores env_file on docker compose v2.22.0 - v5.4.x (docker/compose#14001).
-//   - services using volumes_from or sharing a namespace with another service get a hash `config --hash` can
-//     never reproduce.
+//   - for some services docker compose rewrites the configuration before labeling the container, so the label
+//     can't be reproduced with `config --hash` (see composeService.configHashComparable).
+//   - services with a provider are managed by a provider plugin instead of as containers, so their number of
+//     containers can't be checked.
 
 // composeServiceState is the desired state of a compose service.
 type composeServiceState struct {
@@ -93,6 +95,10 @@ type composeServiceState struct {
 
 	// replicas is the number of containers the service should have.
 	replicas int
+
+	// compareReplicas is false when the number of containers can't be compared with replicas
+	// (see composeService.managedByProvider).
+	compareReplicas bool
 
 	// compareConfigHash is false when configHash can't be compared with the containers' label
 	// (see composeService.configHashComparable).
@@ -201,6 +207,11 @@ type composeService struct {
 	Deploy      *struct {
 		Replicas *int `json:"replicas"`
 	} `json:"deploy"`
+	Volumes []struct {
+		Type string `json:"type"`
+	} `json:"volumes"`
+	DependsOn map[string]json.RawMessage `json:"depends_on"`
+	Provider  json.RawMessage            `json:"provider"`
 }
 
 // replicas returns the number of containers the service should have (deploy.replicas or scale, default 1).
@@ -215,22 +226,53 @@ func (s composeService) replicas() int {
 	}
 }
 
+// managedByProvider returns whether the service is managed by a provider plugin (provider: type: <plugin>).
+// Such services don't run as regular containers.
+func (s composeService) managedByProvider() bool {
+	return len(s.Provider) > 0 && string(s.Provider) != "null"
+}
+
 // configHashComparable returns whether the config hash on the service's containers can be compared with
-// `config --hash`.
+// `config --hash`. services contains all services of the project.
 //
 // When creating a container, docker compose rewrites some fields before calculating the config hash it labels
-// the container with, so the label never matches `config --hash` for services which:
+// the container with, so the label doesn't match `config --hash` for services which:
 //   - set network_mode, ipc or pid to service:<name> (replaced with container:<ID of the referenced container>)
 //   - use volumes_from: references to services are replaced with the ID of the referenced container, and
 //     container:<name>[:mode] is replaced with <name>
-func (s composeService) configHashComparable() bool {
+//   - mount an image volume (type: image): the source is replaced with the image ID (docker compose < v5.5),
+//     or with the image name of the referenced service
+//   - depend on a service managed by a provider: variables published by the provider are added to the
+//     environment
+//   - are managed by a provider: the containers, if any, are created by the provider plugin
+func (s composeService) configHashComparable(services map[string]composeService) bool {
+	if s.managedByProvider() {
+		return false
+	}
+
 	for _, mode := range []string{s.NetworkMode, s.Ipc, s.Pid} {
 		if strings.HasPrefix(mode, "service:") {
 			return false
 		}
 	}
 
-	return len(s.VolumesFrom) == 0
+	if len(s.VolumesFrom) > 0 {
+		return false
+	}
+
+	for _, volume := range s.Volumes {
+		if volume.Type == "image" {
+			return false
+		}
+	}
+
+	for dependency := range s.DependsOn {
+		if services[dependency].managedByProvider() {
+			return false
+		}
+	}
+
+	return true
 }
 
 // parseComposeProject returns the services of a resolved (JSON) compose project.
@@ -258,7 +300,8 @@ func newComposeDesiredState(services map[string]composeService, configHashes map
 		desired[name] = composeServiceState{
 			configHash:        configHash,
 			replicas:          service.replicas(),
-			compareConfigHash: service.configHashComparable(),
+			compareReplicas:   !service.managedByProvider(),
+			compareConfigHash: service.configHashComparable(services),
 		}
 	}
 
@@ -377,7 +420,12 @@ func (c Compose) compareState(desired composeDesiredState, containers []composeC
 
 	// detects containers that were removed, as well as changed replicas
 	for _, serviceName := range slices.Sorted(maps.Keys(desired)) {
-		count, replicas := containerCount[serviceName], desired[serviceName].replicas
+		serviceState := desired[serviceName]
+		if !serviceState.compareReplicas {
+			continue
+		}
+
+		count, replicas := containerCount[serviceName], serviceState.replicas
 		if count != replicas {
 			drift = append(drift, fmt.Sprintf("service %s has %d of %d containers", serviceName, count, replicas))
 		}
