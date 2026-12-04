@@ -504,7 +504,16 @@ func testComposeStateDrift(t *testing.T, composeVersion string) {
 }
 
 func Test_ComposeRecreate(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			testComposeRecreate(t, version)
+		})
+	}
+}
+
+func testComposeRecreate(t *testing.T, composeVersion string) {
 	r := runner.New(t)
+	useComposeVersion(t, r, composeVersion)
 
 	const project = "project-recreate"
 	defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
