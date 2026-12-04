@@ -66,6 +66,7 @@ func Test_Compose_compareState(t *testing.T) {
 		skipRestart   bool
 		replicas      map[string]int
 		notComparable map[string]bool
+		notCounted    map[string]bool
 		containers    []composeContainer
 		expected      []string
 	}{
@@ -219,6 +220,15 @@ func Test_Compose_compareState(t *testing.T) {
 			},
 			expected: []string{"container p-web-1 has outdated configuration for service web"},
 		},
+		{
+			name:          "number of containers is not compared for provider services",
+			notComparable: map[string]bool{"redis": true},
+			notCounted:    map[string]bool{"redis": true},
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+			},
+			expected: []string{},
+		},
 	}
 
 	for _, tt := range tests {
@@ -229,7 +239,12 @@ func Test_Compose_compareState(t *testing.T) {
 				if !ok {
 					replicas = 1
 				}
-				desired[name] = composeServiceState{configHash: hash, replicas: replicas, compareConfigHash: !tt.notComparable[name]}
+				desired[name] = composeServiceState{
+					configHash:        hash,
+					replicas:          replicas,
+					compareReplicas:   !tt.notCounted[name],
+					compareConfigHash: !tt.notComparable[name],
+				}
 			}
 
 			c := Compose{Name: "p", SkipRestart: tt.skipRestart}
@@ -307,6 +322,25 @@ const testComposeProject = `{
     "external-volumes": {
       "image": "alpine:3.20",
       "volumes_from": ["container:other-container"]
+    },
+    "tools": {
+      "image": "alpine:3.20",
+      "volumes": [
+        {"type": "bind", "source": "/tmp", "target": "/host-tmp", "bind": {}},
+        {"type": "image", "source": "busybox:latest", "target": "/bb"}
+      ]
+    },
+    "db": {
+      "provider": {"type": "some-plugin"}
+    },
+    "api": {
+      "image": "alpine:3.20",
+      "volumes": [{"type": "volume", "source": "data", "target": "/data"}],
+      "depends_on": {"db": {"condition": "service_started", "required": true}}
+    },
+    "frontend": {
+      "image": "alpine:3.20",
+      "depends_on": {"web": {"condition": "service_started", "required": true}}
     }
   }
 }`
@@ -324,17 +358,22 @@ func Test_newComposeDesiredState(t *testing.T) {
 	assert.NoError(t, err)
 
 	// network_mode referencing a container outside the project (external) doesn't affect the config hash,
-	// volumes_from always does (external-volumes)
+	// volumes_from always does (external-volumes). Depending on a provider service (api) affects the config hash,
+	// depending on a regular service (frontend) doesn't.
 	assert.Equal(t, desired, composeDesiredState{
-		"web":              {configHash: "hash-web", replicas: 2, compareConfigHash: true},
-		"worker":           {configHash: "hash-worker", replicas: 3, compareConfigHash: true},
-		"redis":            {configHash: "hash-redis", replicas: 1, compareConfigHash: true},
-		"disabled":         {configHash: "hash-disabled", replicas: 0, compareConfigHash: true},
-		"sidecar":          {configHash: "hash-sidecar", replicas: 1, compareConfigHash: false},
-		"debugger":         {configHash: "hash-debugger", replicas: 1, compareConfigHash: false},
-		"backup":           {configHash: "hash-backup", replicas: 1, compareConfigHash: false},
-		"external":         {configHash: "hash-external", replicas: 1, compareConfigHash: true},
-		"external-volumes": {configHash: "hash-external-volumes", replicas: 1, compareConfigHash: false},
+		"web":              {configHash: "hash-web", replicas: 2, compareReplicas: true, compareConfigHash: true},
+		"worker":           {configHash: "hash-worker", replicas: 3, compareReplicas: true, compareConfigHash: true},
+		"redis":            {configHash: "hash-redis", replicas: 1, compareReplicas: true, compareConfigHash: true},
+		"disabled":         {configHash: "hash-disabled", replicas: 0, compareReplicas: true, compareConfigHash: true},
+		"sidecar":          {configHash: "hash-sidecar", replicas: 1, compareReplicas: true, compareConfigHash: false},
+		"debugger":         {configHash: "hash-debugger", replicas: 1, compareReplicas: true, compareConfigHash: false},
+		"backup":           {configHash: "hash-backup", replicas: 1, compareReplicas: true, compareConfigHash: false},
+		"external":         {configHash: "hash-external", replicas: 1, compareReplicas: true, compareConfigHash: true},
+		"external-volumes": {configHash: "hash-external-volumes", replicas: 1, compareReplicas: true, compareConfigHash: false},
+		"tools":            {configHash: "hash-tools", replicas: 1, compareReplicas: true, compareConfigHash: false},
+		"db":               {configHash: "hash-db", replicas: 1, compareReplicas: false, compareConfigHash: false},
+		"api":              {configHash: "hash-api", replicas: 1, compareReplicas: true, compareConfigHash: false},
+		"frontend":         {configHash: "hash-frontend", replicas: 1, compareReplicas: true, compareConfigHash: true},
 	})
 
 	delete(hashes, "web")
@@ -364,6 +403,9 @@ func Test_composeService(t *testing.T) {
 		{name: "network_mode host", config: `{"network_mode": "host"}`, replicas: 1, hashComparable: true},
 		{name: "network_mode container", config: `{"network_mode": "container:vpn"}`, replicas: 1, hashComparable: true},
 		{name: "volumes_from container", config: `{"volumes_from": ["container:app"]}`, replicas: 1},
+		{name: "image volume", config: `{"volumes": [{"type": "image", "source": "busybox"}]}`, replicas: 1},
+		{name: "named volume", config: `{"volumes": [{"type": "volume", "source": "data"}]}`, replicas: 1, hashComparable: true},
+		{name: "provider", config: `{"provider": {"type": "some-plugin"}}`, replicas: 1},
 	}
 
 	for _, tt := range tests {
@@ -372,7 +414,7 @@ func Test_composeService(t *testing.T) {
 			assert.NoError(t, json.Unmarshal([]byte(tt.config), &service))
 
 			assert.Equal(t, service.replicas(), tt.replicas)
-			assert.Equal(t, service.configHashComparable(), tt.hashComparable)
+			assert.Equal(t, service.configHashComparable(nil), tt.hashComparable)
 		})
 	}
 }
