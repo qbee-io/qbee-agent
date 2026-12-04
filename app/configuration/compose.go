@@ -44,12 +44,34 @@ type Compose struct {
 
 	// UseContext defines if build context should be used.
 	UseContext bool `json:"use_context,omitempty"`
+
+	// Recreate defines which containers are recreated when the project is applied:
+	//  - "force" (default): all containers are recreated (docker compose up --force-recreate).
+	//  - "changed": only containers whose configuration or image changed are recreated.
+	Recreate string `json:"recreate,omitempty"`
 }
 
 const composeFile = "compose.yml"
 const composeResolvedFile = "compose.resolved.json"
 const composeContext = "context"
 const dockerComposeTimeout = "60"
+
+// Recreate policies accepted by Compose.Recreate.
+const (
+	composeRecreateForce   = "force"
+	composeRecreateChanged = "changed"
+)
+
+// validate checks that the project options are valid.
+func (c Compose) validate() error {
+	switch c.Recreate {
+	case "", composeRecreateForce, composeRecreateChanged:
+		return nil
+	default:
+		return fmt.Errorf("unsupported recreate policy %q (supported: %s, %s)",
+			c.Recreate, composeRecreateForce, composeRecreateChanged)
+	}
+}
 
 const composeStateFile = "compose.state.json"
 

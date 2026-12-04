@@ -119,6 +119,11 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			continue
 		}
 
+		if err := project.validate(); err != nil {
+			ReportError(ctx, err, "Invalid configuration for compose project %s", project.Name)
+			return err
+		}
+
 		created, err := project.getResources(ctx, service)
 		if err != nil {
 			ReportError(ctx, err, "Cannot get resources for compose project %s", project.Name)
@@ -195,7 +200,7 @@ func (c Compose) baseCommand(service *Service, file string) []string {
 // upCommand returns the command which brings the project into the desired state.
 // It deploys the resolved compose file (see resolve).
 func (c Compose) upCommand(service *Service) []string {
-	return append(c.baseCommand(service, composeResolvedFile),
+	cmd := append(c.baseCommand(service, composeResolvedFile),
 		"up",
 		"--build",
 		"--remove-orphans",
@@ -203,8 +208,13 @@ func (c Compose) upCommand(service *Service) []string {
 		"--timeout",
 		dockerComposeTimeout,
 		"--timestamps",
-		"--force-recreate",
 	)
+
+	if c.Recreate != composeRecreateChanged {
+		cmd = append(cmd, "--force-recreate")
+	}
+
+	return cmd
 }
 
 // SecretsList returns a list of all secrets.
