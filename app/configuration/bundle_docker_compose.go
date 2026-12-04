@@ -52,6 +52,10 @@ type DockerComposeBundle struct {
 
 	// Clean removes all docker compose projects that are not defined in the bundle.
 	Clean bool `json:"clean,omitempty"`
+
+	// KeepVolumes keeps the volumes of projects removed by Clean, so their data is preserved
+	// (e.g. if the project is added again). By default, the volumes are removed with the project.
+	KeepVolumes bool `json:"keep_volumes,omitempty"`
 }
 
 var dockerComposeVersionRE = regexp.MustCompile(`Docker Compose version v?([0-9.]+)`)
@@ -152,6 +156,8 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 				continue
 			}
 
+			// If the project has drifted and no new resources were created, report a warning before re-applying. This
+			// helps to inform the user that the project is not in the desired state and will be corrected.
 			ReportWarning(ctx, strings.Join(drift, "\n"),
 				"Compose project %s is not in the desired state. Re-applying project", project.Name)
 		}
@@ -364,7 +370,7 @@ func (d DockerComposeBundle) clean(ctx context.Context, service *Service, config
 			continue
 		}
 
-		if err := removeComposeProject(ctx, service, projectName); err != nil {
+		if err := removeComposeProject(ctx, service, projectName, d.KeepVolumes); err != nil {
 			return fmt.Errorf("cannot stop compose project %s: %w", projectName, err)
 		}
 	}
@@ -372,8 +378,9 @@ func (d DockerComposeBundle) clean(ctx context.Context, service *Service, config
 	return nil
 }
 
-// removeComposeProject removes the project's containers, images and volumes, and its directory.
-func removeComposeProject(ctx context.Context, service *Service, projectName string) error {
+// removeComposeProject removes the project's containers and images, its volumes unless keepVolumes is set,
+// and its directory.
+func removeComposeProject(ctx context.Context, service *Service, projectName string, keepVolumes bool) error {
 	dockerComposeStop := []string{
 		"docker",
 		"compose",
@@ -381,11 +388,14 @@ func removeComposeProject(ctx context.Context, service *Service, projectName str
 		projectName,
 		"down",
 		"--remove-orphans",
-		"--volumes",
 		"--timeout",
 		"60",
 		"--rmi",
 		"all",
+	}
+
+	if !keepVolumes {
+		dockerComposeStop = append(dockerComposeStop, "--volumes")
 	}
 
 	if _, err := utils.RunCommand(ctx, dockerComposeStop); err != nil {

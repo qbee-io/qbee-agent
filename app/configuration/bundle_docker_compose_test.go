@@ -380,6 +380,55 @@ func testComposeWithClean(t *testing.T, composeVersion string) {
 	assert.False(t, exists)
 }
 
+func Test_ComposeWithCleanKeepVolumes(t *testing.T) {
+	tests := []struct {
+		name        string
+		keepVolumes bool
+	}{
+		{name: "volumes removed by default"},
+		{name: "volumes kept", keepVolumes: true},
+	}
+
+	for _, version := range composeVersions {
+		for _, tt := range tests {
+			t.Run(composeVersionName(version)+"/"+tt.name, func(t *testing.T) {
+				r := runner.New(t)
+				useComposeVersion(t, r, version)
+
+				const project = "project-volumes"
+				const volume = project + "_data"
+
+				config := newComposeTestConfig(configuration.Compose{
+					Name: project,
+					File: "file:///docker-compose/compose-volume.yml",
+				})
+
+				reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Length(t, reports, 2)
+
+				// remove the project from the configuration
+				config.BundleData.DockerCompose.Projects = []configuration.Compose{}
+				config.BundleData.DockerCompose.Clean = true
+				config.BundleData.DockerCompose.KeepVolumes = tt.keepVolumes
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Empty(t, reports)
+
+				output := r.MustExec("docker", "compose", "ls", "--all")
+				assert.False(t, strings.Contains(string(output), project))
+
+				_, err := r.Exec("docker", "volume", "inspect", volume)
+				volumeExists := err == nil
+				assert.Equal(t, volumeExists, tt.keepVolumes)
+
+				if volumeExists {
+					r.MustExec("docker", "volume", "rm", volume)
+				}
+			})
+		}
+	}
+}
+
 func newComposeTestConfig(projects ...configuration.Compose) configuration.CommittedConfig {
 	dockerComposeBundle := configuration.DockerComposeBundle{Projects: projects}
 	dockerComposeBundle.Enabled = true
