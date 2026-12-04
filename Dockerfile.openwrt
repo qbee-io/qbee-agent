@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/go \
     main.go
 
 # Get the openwrt rootfs
-ADD https://downloads.openwrt.org/releases/23.05.0/targets/x86/64/openwrt-23.05.0-x86-64-rootfs.tar.gz /src/rootfs.tar.gz
+ADD https://downloads.openwrt.org/releases/24.10.8/targets/x86/64/openwrt-24.10.8-x86-64-rootfs.tar.gz /src/rootfs.tar.gz
 RUN mkdir /rootfs
 RUN tar -xz -C /rootfs -f /src/rootfs.tar.gz
 RUN rm -f /rootfs/etc/resolv.conf
