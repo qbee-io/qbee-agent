@@ -406,6 +406,10 @@ func Test_composeService(t *testing.T) {
 		{name: "image volume", config: `{"volumes": [{"type": "image", "source": "busybox"}]}`, replicas: 1},
 		{name: "named volume", config: `{"volumes": [{"type": "volume", "source": "data"}]}`, replicas: 1, hashComparable: true},
 		{name: "provider", config: `{"provider": {"type": "some-plugin"}}`, replicas: 1},
+		{name: "use_api_socket", config: `{"use_api_socket": true}`, replicas: 1},
+		{name: "use_api_socket disabled", config: `{"use_api_socket": false}`, replicas: 1, hashComparable: true},
+		{name: "models", config: `{"models": {"llm": null}}`, replicas: 1},
+		{name: "models with variables", config: `{"models": {"llm": {"endpoint_var": "AI_URL"}}}`, replicas: 1},
 	}
 
 	for _, tt := range tests {
