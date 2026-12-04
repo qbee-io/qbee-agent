@@ -188,8 +188,10 @@ type composeService struct {
 	Volumes []struct {
 		Type string `json:"type"`
 	} `json:"volumes"`
-	DependsOn map[string]json.RawMessage `json:"depends_on"`
-	Provider  json.RawMessage            `json:"provider"`
+	DependsOn    map[string]json.RawMessage `json:"depends_on"`
+	Provider     json.RawMessage            `json:"provider"`
+	UseAPISocket bool                       `json:"use_api_socket"`
+	Models       map[string]json.RawMessage `json:"models"`
 }
 
 // replicas returns the number of containers the service should have (deploy.replicas or scale, default 1).
@@ -223,6 +225,9 @@ func (s composeService) managedByProvider() bool {
 //   - depend on a service managed by a provider: variables published by the provider are added to the
 //     environment
 //   - are managed by a provider: the containers, if any, are created by the provider plugin
+//   - set use_api_socket: the docker socket is mounted and, if the user running docker compose has registry
+//     credentials, DOCKER_CONFIG and a config file with the credentials are added
+//   - use models: the model name and endpoint (from Docker Model Runner) are added to the environment
 func (s composeService) configHashComparable(services map[string]composeService) bool {
 	if s.managedByProvider() {
 		return false
@@ -234,7 +239,7 @@ func (s composeService) configHashComparable(services map[string]composeService)
 		}
 	}
 
-	if len(s.VolumesFrom) > 0 {
+	if len(s.VolumesFrom) > 0 || s.UseAPISocket || len(s.Models) > 0 {
 		return false
 	}
 
