@@ -178,8 +178,18 @@ func Test_ComposeWithParams(t *testing.T) {
 }
 
 func Test_ComposeWithBuildContext(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			testComposeWithBuildContext(t, version)
+		})
+	}
+}
 
+func testComposeWithBuildContext(t *testing.T, composeVersion string) {
 	r := runner.New(t)
+	useComposeVersion(t, r, composeVersion)
+
+	defer r.MustExec("docker", "compose", "-p", "project-a", "down", "--remove-orphans", "--volumes", "--timeout", "60", "--rmi", "all")
 
 	dockerComposeBundle := configuration.DockerComposeBundle{
 		Projects: []configuration.Compose{
@@ -241,7 +251,6 @@ func Test_ComposeWithBuildContext(t *testing.T) {
 		"[INFO] Started compose project project-a",
 	}
 	assert.Equal(t, reports, expectedReports)
-	r.MustExec("docker", "compose", "-p", "project-b", "down", "--remove-orphans", "--volumes", "--timeout", "60", "--rmi", "all")
 }
 
 func Test_ComposeWithPreCondition(t *testing.T) {
@@ -322,8 +331,16 @@ func Test_ComposeWithSkipRestart(t *testing.T) {
 }
 
 func Test_ComposeWithClean(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			testComposeWithClean(t, version)
+		})
+	}
+}
 
+func testComposeWithClean(t *testing.T, composeVersion string) {
 	r := runner.New(t)
+	useComposeVersion(t, r, composeVersion)
 
 	dockerComposeBundle := configuration.DockerComposeBundle{
 		Projects: []configuration.Compose{
@@ -375,10 +392,47 @@ func newComposeTestConfig(projects ...configuration.Compose) configuration.Commi
 	}
 }
 
+// legacyComposeVersion is an older docker compose version installed in the test image next to the latest one
+// (see Dockerfile). It's the version shipped with Yocto scarthgap.
+const legacyComposeVersion = "2.26.0"
+
+// composeVersions are the docker compose versions the state checks are tested with ("" is the latest version).
+var composeVersions = []string{"", legacyComposeVersion}
+
+// composeVersionName returns the subtest name for the given docker compose version.
+func composeVersionName(version string) string {
+	if version == "" {
+		return "latest"
+	}
+	return "v" + version
+}
+
+// useComposeVersion switches docker compose in the runner container to the given version ("" is the latest
+// version). This only affects the given runner, as each runner has its own container.
+func useComposeVersion(t *testing.T, r *runner.Runner, version string) {
+	if version == "" {
+		return
+	}
+
+	r.MustExec("ln", "-sf", "/usr/local/lib/docker-compose/"+version+"/docker-compose",
+		"/usr/libexec/docker/cli-plugins/docker-compose")
+
+	assert.Equal(t, strings.TrimSpace(string(r.MustExec("docker", "compose", "version", "--short"))), version)
+}
+
 // Test_ComposeStateDrift verifies that the running state is compared with the deployed compose file,
 // including services using env_file (see https://github.com/docker/compose/issues/14001).
 func Test_ComposeStateDrift(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			testComposeStateDrift(t, version)
+		})
+	}
+}
+
+func testComposeStateDrift(t *testing.T, composeVersion string) {
 	r := runner.New(t)
+	useComposeVersion(t, r, composeVersion)
 
 	const project = "project-drift"
 	defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
@@ -458,31 +512,34 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := runner.New(t)
+	for _, version := range composeVersions {
+		for _, tt := range tests {
+			t.Run(composeVersionName(version)+"/"+tt.name, func(t *testing.T) {
+				r := runner.New(t)
+				useComposeVersion(t, r, version)
 
-			const project = "project-legacy"
-			defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+				const project = "project-legacy"
+				defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
 
-			config := newComposeTestConfig(configuration.Compose{
-				Name: project,
-				File: "file:///docker-compose/" + tt.file,
+				config := newComposeTestConfig(configuration.Compose{
+					Name: project,
+					File: "file:///docker-compose/" + tt.file,
+				})
+
+				reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Length(t, reports, 2)
+
+				// re-deploy the project from the downloaded compose file, as earlier agent versions did
+				projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
+				r.MustExec("docker", "compose",
+					"--project-name", project,
+					"--project-directory", projectDir+"/context",
+					"--file", projectDir+"/compose.yml",
+					"up", "--remove-orphans", "--wait", "--timeout", "60", "--force-recreate")
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Empty(t, reports)
 			})
-
-			reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
-			assert.Length(t, reports, 2)
-
-			// re-deploy the project from the downloaded compose file, as earlier agent versions did
-			projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
-			r.MustExec("docker", "compose",
-				"--project-name", project,
-				"--project-directory", projectDir+"/context",
-				"--file", projectDir+"/compose.yml",
-				"up", "--remove-orphans", "--wait", "--timeout", "60", "--force-recreate")
-
-			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
-			assert.Empty(t, reports)
-		})
+		}
 	}
 }

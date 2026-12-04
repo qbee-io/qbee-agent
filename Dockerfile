@@ -48,6 +48,14 @@ RUN echo \
 RUN apt-get update && apt-get upgrade -y
 RUN apt-get install docker-ce-cli podman sudo -y
 
+# Install an older docker compose release next to the latest one (installed with docker-ce-cli), so that tests can
+# switch to it. 2.26.0 is the version shipped with Yocto scarthgap.
+ARG legacy_compose_version=2.26.0
+RUN install -d /usr/local/lib/docker-compose/${legacy_compose_version} && \
+  curl -fsSL -o /usr/local/lib/docker-compose/${legacy_compose_version}/docker-compose \
+    "https://github.com/docker/compose/releases/download/v${legacy_compose_version}/docker-compose-linux-$(uname -m)" && \
+  chmod 0755 /usr/local/lib/docker-compose/${legacy_compose_version}/docker-compose
+
 # create empty agent configuration directory
 RUN mkdir /etc/qbee && echo '{}' > /etc/qbee/qbee-agent.json
 
