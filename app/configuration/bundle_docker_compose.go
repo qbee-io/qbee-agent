@@ -162,6 +162,8 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 				continue
 			}
 
+			// If the project has drifted and no new resources were created, report a warning before re-applying. This
+			// helps to inform the user that the project is not in the desired state and will be corrected.
 			ReportWarning(ctx, strings.Join(drift, "\n"),
 				"Compose project %s is not in the desired state. Re-applying project", project.Name)
 		}
