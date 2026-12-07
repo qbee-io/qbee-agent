@@ -87,9 +87,6 @@ const composeStateFile = "compose.state.json"
 //   - a service has a different number of containers, e.g. a container was removed
 //   - a container is not running
 //
-// Containers of services in inactive profiles (e.g. started manually with --profile) are not part of the deployed
-// project, so they are ignored (see projectContainers).
-//
 // The config hash labels are compared with the labels docker compose set when deploying the project, rather than
 // with `docker compose config --hash`, as that hash can't be reproduced reliably: it ignores env_file on docker
 // compose v2.22.0 - v5.4.x (docker/compose#14001), and docker compose changes the configuration of many services
@@ -104,11 +101,6 @@ const composeStateFile = "compose.state.json"
 // composeResolvedFile is the file deployed by upCommand. It's the output of `docker compose config`, which has
 // variables interpolated and env_file contents merged into the service environment. A change to any of these
 // therefore changes the checksum, even if the downloaded compose file didn't change.
-//
-// Services of all profiles are included, with their profiles. Otherwise, services in inactive profiles would be
-// missing from the resolved file, and `up --remove-orphans` would remove their containers (e.g. started manually
-// with --profile), which isn't done when deploying the downloaded compose file. Which profiles are active is still
-// decided by `up` (COMPOSE_PROFILES).
 func (c Compose) resolve(ctx context.Context, service *Service) (string, error) {
 	resolved, err := c.writeResolvedFile(ctx, service)
 	if err != nil {
@@ -123,7 +115,7 @@ func (c Compose) resolve(ctx context.Context, service *Service) (string, error) 
 // writeResolvedFile writes the output of `docker compose config` for the downloaded compose file to
 // composeResolvedFile and returns it.
 func (c Compose) writeResolvedFile(ctx context.Context, service *Service) ([]byte, error) {
-	cmd := append(c.baseCommand(service, composeFile), "--profile", "*", "config", "--format", "json")
+	cmd := append(c.baseCommand(service, composeFile), "config", "--format", "json")
 
 	resolved, err := utils.RunCommand(ctx, cmd)
 	if err != nil {
@@ -239,7 +231,7 @@ func (c Compose) recordPendingDeployment(service *Service) error {
 
 // recordDeployedState records the current containers of the project as its deployed state.
 func (c Compose) recordDeployedState(ctx context.Context, service *Service, resolvedChecksum string) error {
-	containers, err := c.projectContainers(ctx, service)
+	containers, err := c.listContainers(ctx)
 	if err != nil {
 		return err
 	}
@@ -302,65 +294,6 @@ func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error)
 	return parseComposeContainers(string(output))
 }
 
-// projectContainers returns the containers belonging to the deployed project, i.e. all containers of the project
-// except those of services in inactive profiles.
-func (c Compose) projectContainers(ctx context.Context, service *Service) ([]composeContainer, error) {
-	containers, err := c.listContainers(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	resolved, err := os.ReadFile(filepath.Join(c.getProjectDirectory(service), composeResolvedFile))
-	if err != nil {
-		return nil, err
-	}
-
-	inactive, err := inactiveServices(resolved, os.Getenv("COMPOSE_PROFILES"))
-	if err != nil {
-		return nil, err
-	}
-
-	return slices.DeleteFunc(containers, func(container composeContainer) bool {
-		return slices.Contains(inactive, container.Service)
-	}), nil
-}
-
-// inactiveServices returns the services of the resolved compose file which are only in profiles that are not
-// active. activeProfiles is a comma separated list of profiles (COMPOSE_PROFILES), where "*" activates all.
-func inactiveServices(resolved []byte, activeProfiles string) ([]string, error) {
-	var project struct {
-		Services map[string]struct {
-			Profiles []string `json:"profiles"`
-		} `json:"services"`
-	}
-
-	if err := json.Unmarshal(resolved, &project); err != nil {
-		return nil, fmt.Errorf("cannot parse resolved compose file: %w", err)
-	}
-
-	active := strings.Split(activeProfiles, ",")
-	if slices.Contains(active, "*") {
-		return nil, nil
-	}
-
-	inactive := make([]string, 0)
-	for name, composeService := range project.Services {
-		if len(composeService.Profiles) == 0 {
-			continue
-		}
-
-		if !slices.ContainsFunc(composeService.Profiles, func(profile string) bool {
-			return slices.Contains(active, profile)
-		}) {
-			inactive = append(inactive, name)
-		}
-	}
-
-	slices.Sort(inactive)
-
-	return inactive, nil
-}
-
 // parseComposeContainers parses output of docker ps using composeContainerFormat.
 func parseComposeContainers(output string) ([]composeContainer, error) {
 	containers := make([]composeContainer, 0)
@@ -392,7 +325,7 @@ func parseComposeContainers(output string) ([]composeContainer, error) {
 // detectDrift compares the recorded state of the project with the containers present in the system.
 // It returns a human-readable list of differences, which is empty when the project is in the deployed state.
 func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChecksum string) ([]string, error) {
-	containers, err := c.projectContainers(ctx, service)
+	containers, err := c.listContainers(ctx)
 	if err != nil {
 		return nil, err
 	}
