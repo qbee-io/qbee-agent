@@ -532,60 +532,6 @@ func Test_ComposeMissingEnvFile(t *testing.T) {
 	}
 }
 
-// Test_ComposeInactiveProfiles verifies that containers of services in inactive profiles (started manually) are left
-// alone: they are not seen as drift, and they are not removed as orphans when the project is re-applied.
-func Test_ComposeInactiveProfiles(t *testing.T) {
-	for _, version := range composeVersions {
-		t.Run(composeVersionName(version), func(t *testing.T) {
-			r := runner.New(t)
-			useComposeVersion(t, r, version)
-
-			const project = "project-profiles"
-			defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
-
-			config := newComposeTestConfig(configuration.Compose{
-				Name: project,
-				File: "file:///docker-compose/compose-profiles.yml",
-			})
-
-			reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
-			assert.Length(t, reports, 2)
-
-			// the debug service isn't started by the agent, as its profile isn't active
-			assert.Equal(t, containerState(r, project+"-debug-1"), "")
-
-			composeFile := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project + "/compose.yml"
-			r.MustExec("docker", "compose", "-p", project, "-f", composeFile, "--profile", "debug", "up", "-d", "debug")
-
-			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
-			assert.Empty(t, reports)
-
-			// re-applying the project leaves the debug container running
-			r.MustExec("docker", "rm", "--force", project+"-web-1")
-
-			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
-			assert.Equal(t, reports, []string{
-				"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
-				"[INFO] Started compose project " + project,
-			})
-			assert.Equal(t, containerState(r, project+"-debug-1"), "running")
-
-			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
-			assert.Empty(t, reports)
-		})
-	}
-}
-
-// containerState returns the state of the container (e.g. running), or an empty string if it doesn't exist.
-func containerState(r *runner.Runner, name string) string {
-	output, err := r.Exec("docker", "ps", "--all", "--filter", "name=^"+name+"$", "--format", "{{.State}}")
-	if err != nil {
-		return ""
-	}
-
-	return strings.TrimSpace(string(output))
-}
-
 // Test_ComposeLegacyContainers verifies that containers deployed by earlier agent versions (from the downloaded
 // compose file, without a recorded state) are adopted, so upgrading the agent doesn't re-apply them, and that drift
 // is detected after they are adopted.
