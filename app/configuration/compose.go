@@ -197,6 +197,16 @@ func (c Compose) saveDeployedState(service *Service, state *composeDeployedState
 	return writeFileAnchored(c.deployedStatePath(service), data, 0700, 0600)
 }
 
+// recordPendingDeployment records an empty state until the deployment completes, so that a recorded state always
+// means the last deployment succeeded. Usually the previous state would also detect a failed deployment (its
+// checksum or containers no longer match), but not when there is no previous state:
+//   - after an agent upgrade, the containers deployed by the earlier agent would be adopted with the new checksum,
+//     and the changed configuration would never be applied
+//   - with skip_restart, a project without containers is not seen as drift, and would never be deployed
+func (c Compose) recordPendingDeployment(service *Service) error {
+	return c.saveDeployedState(service, &composeDeployedState{})
+}
+
 // recordDeployedState records the current containers of the project as its deployed state.
 func (c Compose) recordDeployedState(ctx context.Context, service *Service, resolvedChecksum string) error {
 	containers, err := c.listContainers(ctx)
