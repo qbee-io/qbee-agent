@@ -1,8 +1,0 @@
----
-services:
-  web:
-    image: nginx:alpine
-  debug:
-    image: nginx:alpine
-    profiles:
-      - debug
