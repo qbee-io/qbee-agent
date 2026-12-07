@@ -427,3 +427,32 @@ func Test_Compose_validate(t *testing.T) {
 	}
 	assert.NotEmpty(t, Compose{Recreate: "never"}.validate())
 }
+
+func Test_inactiveServices(t *testing.T) {
+	resolved := []byte(`{"services": {
+		"web": {"image": "nginx"},
+		"debug": {"image": "nginx", "profiles": ["debug"]},
+		"tools": {"image": "nginx", "profiles": ["debug", "tools"]}
+	}}`)
+
+	tests := []struct {
+		activeProfiles string
+		expected       []string
+	}{
+		{activeProfiles: "", expected: []string{"debug", "tools"}},
+		{activeProfiles: "tools", expected: []string{"debug"}},
+		{activeProfiles: "other,debug", expected: []string{}},
+		{activeProfiles: "*", expected: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.activeProfiles, func(t *testing.T) {
+			inactive, err := inactiveServices(resolved, tt.activeProfiles)
+			assert.NoError(t, err)
+			assert.Equal(t, inactive, tt.expected)
+		})
+	}
+
+	_, err := inactiveServices([]byte("garbage"), "")
+	assert.True(t, err != nil)
+}
