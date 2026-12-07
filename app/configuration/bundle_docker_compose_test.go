@@ -551,6 +551,43 @@ func testComposeRecreate(t *testing.T, composeVersion string) {
 	assert.NotEqual(t, containerID(r, project+"-redis-1"), redisID)
 }
 
+// Test_ComposeMissingEnvFile verifies that a new project which can't be resolved yet (its env_file is missing) is
+// deployed once the env_file appears, even with skip_restart and without changes to the compose file.
+func Test_ComposeMissingEnvFile(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			r := runner.New(t)
+			useComposeVersion(t, r, version)
+
+			const project = "project-missing-env"
+			defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+			config := newComposeTestConfig(configuration.Compose{
+				Name:        project,
+				File:        "file:///docker-compose/compose-envfile.yml",
+				SkipRestart: true,
+			})
+
+			r.MustExec("rm", "/docker-compose/app.env")
+
+			reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 2)
+			assert.True(t, strings.HasPrefix(reports[1], "[ERR] Cannot resolve compose file for project "+project))
+
+			r.CreateFileWithPerms("/docker-compose/app.env", []byte("DEBUG=1\n"), 0644)
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Equal(t, reports, []string{
+				"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+				"[INFO] Started compose project " + project,
+			})
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Empty(t, reports)
+		})
+	}
+}
+
 // Test_ComposeLegacyContainers verifies that containers deployed by earlier agent versions (from the downloaded
 // compose file, without a recorded state) are adopted, so upgrading the agent doesn't re-apply them, and that drift
 // is detected after they are adopted.
