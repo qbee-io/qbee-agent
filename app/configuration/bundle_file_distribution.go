@@ -18,8 +18,24 @@ package configuration
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"go.qbee.io/agent/app/utils"
 )
+
+// FileDistributionPendingDirectory holds a marker for every file set whose after command has not succeeded yet.
+// Markers survive reboots, so an after command interrupted by e.g. a power loss is retried on the next run.
+const FileDistributionPendingDirectory = "file_distribution_pending"
 
 // FileDistributionBundle controls files in the system.
 //
@@ -89,14 +105,27 @@ type File struct {
 }
 
 // Execute file distribution config on the system.
+// An after command runs when files were replaced, and is retried on later runs until it succeeds.
 func (fd FileDistributionBundle) Execute(ctx context.Context, service *Service) error {
-	for _, fileSet := range fd.FileSets {
+	pendingDir := filepath.Join(service.cacheDirectory, FileDistributionPendingDirectory)
+	markerNames := fd.pendingMarkerNames()
+
+	defer prunePendingMarkers(pendingDir, markerNames)
+
+	for i, fileSet := range fd.FileSets {
 		if !CheckCondition(ctx, fileSet.PreCondition) {
 			continue
 		}
 
 		parameters := templateParametersMap(fileSet.TemplateParameters)
 		anythingChanged := false
+		marker := filepath.Join(pendingDir, markerNames[i])
+
+		// record the pending after command before the first file is replaced, so it is not lost on a power failure
+		downloadCtx := ctx
+		if fileSet.AfterCommand != "" {
+			downloadCtx = withBeforeReplace(ctx, pendingMarkerWriter(marker))
+		}
 
 		for _, file := range fileSet.Files {
 			var err error
@@ -114,9 +143,9 @@ func (fd FileDistributionBundle) Execute(ctx context.Context, service *Service) 
 			var created bool
 
 			if file.IsTemplate {
-				created, err = service.downloadTemplateFile(ctx, fileSet.Label, fileSource, fileDestination, file, parameters)
+				created, err = service.downloadTemplateFile(downloadCtx, fileSet.Label, fileSource, fileDestination, file, parameters)
 			} else {
-				created, err = service.downloadFile(ctx, fileSet.Label, fileSource, fileDestination, file)
+				created, err = service.downloadFile(downloadCtx, fileSet.Label, fileSource, fileDestination, file)
 			}
 
 			if err != nil {
@@ -128,16 +157,154 @@ func (fd FileDistributionBundle) Execute(ctx context.Context, service *Service) 
 			}
 		}
 
-		if anythingChanged && fileSet.AfterCommand != "" {
-			output, err := RunCommand(ctx, fileSet.AfterCommand)
+		if fileSet.AfterCommand == "" {
+			continue
+		}
+
+		if !anythingChanged {
+			pending, err := isPendingMarkerValid(marker)
 			if err != nil {
-				ReportError(ctx, output, msgWithLabel(fileSet.Label, "After command failed: %v"), err)
+				ReportError(ctx, err, "%s", msgWithLabel(fileSet.Label, "Unable to check for pending after command"))
 				return err
 			}
 
-			ReportInfo(ctx, output, "%s", msgWithLabel(fileSet.Label, "Successfully executed after command"))
+			if !pending {
+				continue
+			}
 		}
+
+		output, err := RunCommand(ctx, fileSet.AfterCommand)
+		if err != nil {
+			ReportError(ctx, output, msgWithLabel(fileSet.Label, "After command failed: %v"), err)
+			return err
+		}
+
+		if err = os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			ReportWarning(ctx, err, "%s", msgWithLabel(fileSet.Label, "Unable to clear pending after command"))
+		}
+
+		ReportInfo(ctx, output, "%s", msgWithLabel(fileSet.Label, "Successfully executed after command"))
 	}
 
 	return nil
+}
+
+// pendingMarkerNames returns the marker file name of every file set, in order, or "" if it has no after command.
+//
+// A file set is identified by its configured destinations, so that a new version of it (new contents, parameters or
+// after command) takes over the pending after command of the previous one. File sets with the same destinations are
+// told apart by their order.
+func (fd FileDistributionBundle) pendingMarkerNames() []string {
+	names := make([]string, len(fd.FileSets))
+	seen := make(map[string]int)
+
+	for i, fileSet := range fd.FileSets {
+		if fileSet.AfterCommand == "" {
+			continue
+		}
+
+		destinations := make([]string, 0, len(fileSet.Files))
+		for _, file := range fileSet.Files {
+			destinations = append(destinations, file.Destination)
+		}
+
+		slices.Sort(destinations)
+
+		digest := sha256.Sum256([]byte(strings.Join(destinations, "\x00")))
+		name := hex.EncodeToString(digest[:])
+
+		names[i] = name + "-" + strconv.Itoa(seen[name])
+		seen[name]++
+	}
+
+	return names
+}
+
+// pendingMarkerWriter returns a beforeReplaceFunc which records each replaced file and its new digest in the marker.
+// The marker is synced to disk before the file is replaced.
+func pendingMarkerWriter(marker string) beforeReplaceFunc {
+	files := make(map[string]string)
+
+	return func(dst, digest string) error {
+		files[dst] = digest
+
+		if err := writePendingMarker(marker, files); err != nil {
+			return fmt.Errorf("cannot record pending after command: %w", err)
+		}
+
+		return nil
+	}
+}
+
+func writePendingMarker(marker string, files map[string]string) error {
+	data, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(marker)
+
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+
+	if err = utils.WriteFileSync(marker, data, 0600); err != nil {
+		return err
+	}
+
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = dirFile.Close() }()
+
+	return dirFile.Sync()
+}
+
+// isPendingMarkerValid returns true if the marker exists and the files it recorded are still in place.
+// A marker for files which have changed since is stale: it is removed, and false is returned.
+func isPendingMarkerValid(marker string) (bool, error) {
+	data, err := os.ReadFile(marker)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	var files map[string]string
+	if err = json.Unmarshal(data, &files); err != nil {
+		// e.g. a write cut short by a power failure: rather run the after command once too often than never
+		return true, nil
+	}
+
+	for dst, digest := range files {
+		ready, err := isFileReady(dst, &FileMetadata{Tags: map[string]string{fileDigestSHA256Tag: digest}})
+		if err != nil {
+			return false, err
+		}
+
+		if !ready {
+			return false, os.Remove(marker)
+		}
+	}
+
+	return true, nil
+}
+
+// prunePendingMarkers removes markers of file sets which are no longer configured.
+// File sets skipped by their pre-condition are still configured, so they keep their markers.
+func prunePendingMarkers(dir string, markerNames []string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+
+	for _, entry := range entries {
+		if !slices.Contains(markerNames, entry.Name()) {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }

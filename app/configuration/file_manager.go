@@ -95,6 +95,26 @@ func (md *FileMetadata) SHA256() string {
 	return md.Tags[fileDigestSHA256Tag]
 }
 
+// beforeReplaceFunc is called right before a file is replaced with new contents having the given SHA256 digest.
+// If it returns an error, the file is left untouched.
+type beforeReplaceFunc func(dst, digest string) error
+
+type beforeReplaceKey struct{}
+
+// withBeforeReplace returns a context making downloadFile and downloadTemplateFile call fn before replacing a file.
+func withBeforeReplace(ctx context.Context, fn beforeReplaceFunc) context.Context {
+	return context.WithValue(ctx, beforeReplaceKey{}, fn)
+}
+
+// callBeforeReplace calls the beforeReplaceFunc set in ctx, if any.
+func callBeforeReplace(ctx context.Context, dst, digest string) error {
+	if fn, ok := ctx.Value(beforeReplaceKey{}).(beforeReplaceFunc); ok && fn != nil {
+		return fn(dst, digest)
+	}
+
+	return nil
+}
+
 // downloadFile and return true when file was created. In case the right file already existed, return false.
 func (srv *Service) downloadFile(ctx context.Context, label, src, dst string, file File) (bool, error) {
 	var err error
@@ -195,6 +215,10 @@ func (srv *Service) downloadMetadataCompare(ctx context.Context, label, src, dst
 		_ = partialDir.Remove(partialName)
 		_ = dstRoot.Remove(partialDirName)
 		return false, fmt.Errorf("downloaded file is incomplete or has invalid contents")
+	}
+
+	if err = callBeforeReplace(ctx, dst, fileMetadata.SHA256()); err != nil {
+		return false, err
 	}
 
 	if err = installPartialDownload(dstRoot, partialDir, partialFile, dst, fileCreateData); err != nil {
@@ -421,7 +445,8 @@ func (srv *Service) downloadTemplateFile(
 	} else {
 		cacheSrc = filepath.Join(srv.cacheDirectory, FileDistributionCacheDirectory, src)
 
-		if _, err = srv.downloadFile(ctx, label, src, cacheSrc, file); err != nil {
+		// the template source in the cache is not a destination file
+		if _, err = srv.downloadFile(withBeforeReplace(ctx, nil), label, src, cacheSrc, file); err != nil {
 			return false, err
 		}
 	}
@@ -445,6 +470,10 @@ func (srv *Service) downloadTemplateFile(
 	fileCreateData, err := determineFileCreateData(dst)
 	if err != nil {
 		return false, fmt.Errorf("error determining local fs data: %w", err)
+	}
+
+	if err = callBeforeReplace(ctx, dst, sha256digest); err != nil {
+		return false, err
 	}
 
 	var srcFile io.ReadCloser

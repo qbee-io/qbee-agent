@@ -183,6 +183,53 @@ func Test_FileDistributionBundle_AfterCommand(t *testing.T) {
 	assert.Equal(t, string(output), "it worked!")
 }
 
+// An after command which did not complete is retried on the next agent run, even though the file is in place.
+func Test_FileDistributionBundle_AfterCommand_RetriedOnNextRun(t *testing.T) {
+	r := runner.New(t)
+
+	localFileRef := "file:///apt-repo/repo/qbee-test_2.1.1_all.deb"
+	destFile := r.GetStateDirectory() + "/test1"
+	flagFile := r.GetStateDirectory() + "/flag"
+	resultFile := r.GetStateDirectory() + "/result"
+
+	agentConfig := configuration.CommittedConfig{
+		Bundles: []string{configuration.BundleFileDistribution},
+		BundleData: configuration.BundleData{
+			FileDistribution: &configuration.FileDistributionBundle{
+				Metadata: configuration.Metadata{Enabled: true},
+				FileSets: []configuration.FileSet{
+					{
+						Files: []configuration.File{
+							{Source: localFileRef, Destination: destFile},
+						},
+						AfterCommand: "test -f " + flagFile + " && echo -n done > " + resultFile,
+					},
+				},
+			},
+		},
+	}
+
+	reports, _ := configuration.ExecuteTestConfigInDocker(r, agentConfig)
+
+	expectedReports := []string{
+		fmt.Sprintf("[INFO] Successfully downloaded file %[1]s to %s", localFileRef, destFile),
+		"[ERR] After command failed: exit status 1",
+	}
+	assert.Equal(t, reports, expectedReports)
+
+	r.MustExec("touch", flagFile)
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, agentConfig)
+	assert.Equal(t, reports, []string{"[INFO] Successfully executed after command"})
+
+	output := r.MustExec("cat", resultFile)
+	assert.Equal(t, string(output), "done")
+
+	// once the after command succeeded, it is not run again for unchanged files
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, agentConfig)
+	assert.Equal(t, len(reports), 0)
+}
+
 func Test_FileDistributionBundle_PreCondition_True(t *testing.T) {
 	r := runner.New(t)
 
