@@ -53,6 +53,36 @@ const dockerComposeTimeout = "60"
 
 const composeStateFile = "compose.state.json"
 
+// baseCommand returns the docker compose command prefix for the project, using the given compose file
+// (relative to the project directory).
+func (c Compose) baseCommand(service *Service, file string) []string {
+	return []string{
+		"docker",
+		"compose",
+		"--project-name",
+		c.Name,
+		"--project-directory",
+		filepath.Join(c.getProjectDirectory(service), composeContext),
+		"--file",
+		filepath.Join(c.getProjectDirectory(service), file),
+	}
+}
+
+// upCommand returns the command which brings the project into the desired state.
+// It deploys the resolved compose file (see resolve).
+func (c Compose) upCommand(service *Service) []string {
+	return append(c.baseCommand(service, composeResolvedFile),
+		"up",
+		"--build",
+		"--remove-orphans",
+		"--wait",
+		"--timeout",
+		dockerComposeTimeout,
+		"--timestamps",
+		"--force-recreate",
+	)
+}
+
 // Detecting drift
 //
 // After deploying a project, the agent records the state docker compose deployed it in (composeDeployedState):
@@ -71,8 +101,11 @@ const composeStateFile = "compose.state.json"
 // before calculating the label (e.g. references to other services, image volumes, providers, models). Comparing
 // the labels with themselves only relies on a container's labels not changing while the container exists.
 //
-// Projects without a recorded state are handled by compareWithoutDeployedState: containers deployed by earlier
-// versions of the agent are adopted, other projects are re-applied.
+// Projects without a recorded state are handled by compareWithRecordedState: containers deployed by earlier versions
+// of the agent are adopted, other projects are re-applied.
+//
+// Containers started with `docker compose run` (one-off containers) are not part of the deployed project, and are
+// ignored (see listContainers).
 
 // resolve renders the downloaded compose file into composeResolvedFile and returns the checksum of the result.
 //
@@ -143,11 +176,6 @@ func newComposeDeployedState(resolvedChecksum string, containers []composeContai
 	}
 
 	for _, container := range containers {
-		// containers started with `docker compose run` are not part of the deployed project
-		if container.OneOff {
-			continue
-		}
-
 		deployedService := state.Services[container.Service]
 		deployedService.Containers++
 
@@ -231,7 +259,6 @@ type composeContainer struct {
 	Name       string
 	Service    string
 	ConfigHash string
-	OneOff     bool
 
 	// ConfigFiles are the compose files the container was deployed from (comma separated).
 	ConfigFiles string
@@ -245,13 +272,13 @@ var composeContainerFormat = strings.Join([]string{
 	"{{.Names}}",
 	fmt.Sprintf(`{{.Label "%s"}}`, composeServiceLabel),
 	fmt.Sprintf(`{{.Label "%s"}}`, composeConfigHashLabel),
-	fmt.Sprintf(`{{.Label "%s"}}`, composeOneOffLabel),
 	fmt.Sprintf(`{{.Label "%s"}}`, composeConfigFiles),
 	"{{.State}}",
 	"{{.Status}}",
 }, "\t")
 
-// listContainers returns all containers (in any state) belonging to the compose project.
+// listContainers returns all containers (in any state) belonging to the compose project, except one-off containers
+// (started with `docker compose run`), which are not part of the deployed project.
 func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) {
 	cmd := []string{
 		"docker",
@@ -260,6 +287,8 @@ func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error)
 		"--no-trunc",
 		"--filter",
 		fmt.Sprintf("label=%s=%s", composeProjectLabel, c.Name),
+		"--filter",
+		fmt.Sprintf("label=%s=False", composeOneOffLabel),
 		"--format",
 		composeContainerFormat,
 	}
@@ -282,7 +311,7 @@ func parseComposeContainers(output string) ([]composeContainer, error) {
 		}
 
 		fields := strings.Split(line, "\t")
-		if len(fields) != 7 {
+		if len(fields) != 6 {
 			return nil, fmt.Errorf("unexpected container listing output: %q", line)
 		}
 
@@ -290,10 +319,9 @@ func parseComposeContainers(output string) ([]composeContainer, error) {
 			Name:        fields[0],
 			Service:     fields[1],
 			ConfigHash:  fields[2],
-			OneOff:      strings.EqualFold(fields[3], "true"),
-			ConfigFiles: fields[4],
-			State:       strings.ToLower(fields[5]),
-			Status:      fields[6],
+			ConfigFiles: fields[3],
+			State:       strings.ToLower(fields[4]),
+			Status:      fields[5],
 		})
 	}
 
@@ -308,53 +336,53 @@ func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChec
 		return nil, err
 	}
 
+	return c.compareWithRecordedState(service, resolvedChecksum, containers)
+}
+
+// compareWithRecordedState compares the recorded state of the project with the containers, like detectDrift.
+//
+// A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
+// recorded state was lost (e.g. a power loss before the state file was written to disk). Containers deployed by an
+// earlier version of the agent are adopted as the deployed state, so that upgrading the agent doesn't re-apply all
+// projects. They are still checked for their state (e.g. stopped). Other projects without a state are re-applied.
+func (c Compose) compareWithRecordedState(
+	service *Service,
+	resolvedChecksum string,
+	containers []composeContainer,
+) ([]string, error) {
 	deployed, err := c.loadDeployedState(service)
 	if err != nil {
 		return nil, err
 	}
 
 	if deployed == nil {
-		return c.compareWithoutDeployedState(service, resolvedChecksum, containers)
+		if len(containers) == 0 || !c.deployedByEarlierAgent(service, containers) {
+			return c.missingStateDrift(containers), nil
+		}
+
+		deployed = newComposeDeployedState(resolvedChecksum, containers)
+		if err := c.saveDeployedState(service, deployed); err != nil {
+			return nil, err
+		}
 	}
 
 	return c.compareState(resolvedChecksum, deployed, containers), nil
 }
 
-// compareWithoutDeployedState handles a project without a recorded state, which is either deployed by an earlier
-// version of the agent, not deployed at all, or its recorded state was lost (e.g. a power loss before the state file
-// was written to disk). It returns a human-readable list of differences, like compareState.
-func (c Compose) compareWithoutDeployedState(
-	service *Service,
-	resolvedChecksum string,
-	containers []composeContainer,
-) ([]string, error) {
-	deployedContainers := slices.DeleteFunc(slices.Clone(containers), func(container composeContainer) bool {
-		return container.OneOff
-	})
-
-	if len(deployedContainers) == 0 {
+// missingStateDrift returns why a project without a recorded state, which isn't adopted, needs to be applied.
+func (c Compose) missingStateDrift(containers []composeContainer) []string {
+	if len(containers) == 0 {
 		// missing containers are not created with SkipRestart, just like stopped containers are not restarted
 		if c.SkipRestart {
-			return []string{}, nil
+			return []string{}
 		}
 
-		return []string{"project is not deployed"}, nil
+		return []string{"project is not deployed"}
 	}
 
 	// Containers deployed by this version of the agent (from the resolved compose file) can't be trusted without a
 	// recorded state, as the deployment may not have completed.
-	if !c.deployedByEarlierAgent(service, deployedContainers) {
-		return []string{"no deployed state is recorded for the project"}, nil
-	}
-
-	// Earlier versions of the agent didn't record the deployed state. Their containers are adopted as they are, so
-	// that upgrading the agent doesn't re-apply all projects. They are still checked for their state (e.g. stopped).
-	deployed := newComposeDeployedState(resolvedChecksum, containers)
-	if err := c.saveDeployedState(service, deployed); err != nil {
-		return nil, err
-	}
-
-	return c.compareState(resolvedChecksum, deployed, containers), nil
+	return []string{"no deployed state is recorded for the project"}
 }
 
 // deployedByEarlierAgent returns whether all containers were deployed from the downloaded compose file, as
@@ -379,22 +407,15 @@ func (c Compose) compareState(
 ) []string {
 	drift := make([]string, 0)
 
-	switch deployed.ResolvedChecksum {
-	case resolvedChecksum:
-	case "":
+	if deployed.ResolvedChecksum == "" {
 		drift = append(drift, "the last deployment of the project didn't complete")
-	default:
+	} else if deployed.ResolvedChecksum != resolvedChecksum {
 		drift = append(drift, "compose configuration changed since the project was deployed")
 	}
 
 	containerCount := make(map[string]int)
 
 	for _, container := range containers {
-		// containers started with `docker compose run` are not part of the deployed project
-		if container.OneOff {
-			continue
-		}
-
 		containerCount[container.Service]++
 
 		if difference := c.compareContainer(deployed, container); difference != "" {

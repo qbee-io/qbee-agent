@@ -457,6 +457,15 @@ func testComposeStateDrift(t *testing.T, composeVersion string) {
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 	assert.Empty(t, reports)
 
+	// one-off containers (docker compose run) are not part of the deployed project
+	composeFile := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project + "/compose.yml"
+	r.MustExec("docker", "compose", "-p", project, "-f", composeFile, "run", "-d", "--name", project+"-oneoff", "web")
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Empty(t, reports)
+
+	r.MustExec("docker", "rm", "--force", project+"-oneoff")
+
 	// changing env_file content changes the desired configuration of the web service
 	// the file must be readable by the agent when running unprivileged
 	r.CreateFileWithPerms("/docker-compose/app.env", []byte("DEBUG=2\n"), 0644)
