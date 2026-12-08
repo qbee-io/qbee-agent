@@ -130,62 +130,7 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			return err
 		}
 
-		created, err := project.getResources(ctx, service)
-		if err != nil {
-			ReportError(ctx, err, "Cannot get resources for compose project %s", project.Name)
-			return err
-		}
-
-		// A changed compose file is always deployed, so the deployment is pending already before resolving it, which
-		// can fail (e.g. a missing env_file). Otherwise, the next run wouldn't know the deployment is pending.
-		if created {
-			if err := project.recordPendingDeployment(service); err != nil {
-				ReportError(ctx, err, "Cannot record state of compose project %s", project.Name)
-				return err
-			}
-		}
-
-		// render the compose file into the file that is deployed (see resolve)
-		resolvedChecksum, err := project.resolve(ctx, service)
-		if err != nil {
-			ReportError(ctx, err, "Cannot resolve compose file for project %s", project.Name)
-			return err
-		}
-
-		// A changed compose file or context (created) is always applied. Otherwise, the project is only re-applied
-		// when it has drifted from the deployed state (e.g. changed env_file, stopped or removed containers).
-		if !created {
-			drift, err := project.detectDrift(ctx, service, resolvedChecksum)
-			if err != nil {
-				ReportError(ctx, err, "Cannot determine state of compose project %s", project.Name)
-				return err
-			}
-
-			if len(drift) == 0 {
-				continue
-			}
-
-			// If the project has drifted and no new resources were created, report a warning before re-applying. This
-			// helps to inform the user that the project is not in the desired state and will be corrected.
-			ReportWarning(ctx, strings.Join(drift, "\n"),
-				"Compose project %s is not in the desired state. Re-applying project", project.Name)
-
-			if err := project.recordPendingDeployment(service); err != nil {
-				ReportError(ctx, err, "Cannot record state of compose project %s", project.Name)
-				return err
-			}
-		}
-
-		output, err := utils.RunCommand(ctx, project.upCommand(service))
-		if err != nil {
-			ReportError(ctx, err, "Cannot start compose project %s", project.Name)
-			return err
-		}
-
-		ReportInfo(ctx, output, "Started compose project %s", project.Name)
-
-		if err := project.recordDeployedState(ctx, service, resolvedChecksum); err != nil {
-			ReportError(ctx, err, "Cannot record state of compose project %s", project.Name)
+		if err := project.apply(ctx, service); err != nil {
 			return err
 		}
 	}
@@ -193,39 +138,69 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 	return nil
 }
 
-// baseCommand returns the docker compose command prefix for the project, using the given compose file
-// (relative to the project directory).
-func (c Compose) baseCommand(service *Service, file string) []string {
-	return []string{
-		"docker",
-		"compose",
-		"--project-name",
-		c.Name,
-		"--project-directory",
-		filepath.Join(c.getProjectDirectory(service), composeContext),
-		"--file",
-		filepath.Join(c.getProjectDirectory(service), file),
-	}
-}
-
-// upCommand returns the command which brings the project into the desired state.
-// It deploys the resolved compose file (see resolve).
-func (c Compose) upCommand(service *Service) []string {
-	cmd := append(c.baseCommand(service, composeResolvedFile),
-		"up",
-		"--build",
-		"--remove-orphans",
-		"--wait",
-		"--timeout",
-		dockerComposeTimeout,
-		"--timestamps",
-	)
-
-	if c.Recreate != composeRecreateChanged {
-		cmd = append(cmd, "--force-recreate")
+// apply downloads the project's compose file and deploys the project when the file changed or the project has
+// drifted from its deployed state (see detectDrift).
+func (c Compose) apply(ctx context.Context, service *Service) error {
+	created, err := c.getResources(ctx, service)
+	if err != nil {
+		ReportError(ctx, err, "Cannot get resources for compose project %s", c.Name)
+		return err
 	}
 
-	return cmd
+	// A changed compose file is always deployed. The pending deployment is recorded before resolving the file, as
+	// resolving can fail (e.g. a missing env_file), and the next run won't see the file as changed.
+	if created {
+		if err := c.recordPendingDeployment(service); err != nil {
+			ReportError(ctx, err, "Cannot record state of compose project %s", c.Name)
+			return err
+		}
+	}
+
+	// render the compose file into the file that is deployed (see resolve)
+	resolvedChecksum, err := c.resolve(ctx, service)
+	if err != nil {
+		ReportError(ctx, err, "Cannot resolve compose file for project %s", c.Name)
+		return err
+	}
+
+	// An unchanged compose file is only re-applied when the project has drifted from the deployed state
+	// (e.g. changed env_file, stopped or removed containers).
+	if !created {
+		drift, err := c.detectDrift(ctx, service, resolvedChecksum)
+		if err != nil {
+			ReportError(ctx, err, "Cannot determine state of compose project %s", c.Name)
+			return err
+		}
+
+		if len(drift) == 0 {
+			return nil
+		}
+
+		// If the project has drifted and the compose file is unchanged, report a warning before re-applying. This
+		// helps to inform the user that the project is not in the desired state and will be corrected.
+		ReportWarning(ctx, strings.Join(drift, "\n"),
+			"Compose project %s is not in the desired state. Re-applying project", c.Name)
+
+		if err := c.recordPendingDeployment(service); err != nil {
+			ReportError(ctx, err, "Cannot record state of compose project %s", c.Name)
+			return err
+		}
+	}
+
+	output, err := utils.RunCommand(ctx, c.upCommand(service))
+	if err != nil {
+		ReportError(ctx, err, "Cannot start compose project %s", c.Name)
+		return err
+	}
+
+	ReportInfo(ctx, output, "Started compose project %s", c.Name)
+
+	if err := c.recordDeployedState(ctx, service, resolvedChecksum); err != nil {
+		ReportError(ctx, err, "Cannot record state of compose project %s", c.Name)
+		return err
+	}
+
+	return nil
 }
 
 // SecretsList returns a list of all secrets.

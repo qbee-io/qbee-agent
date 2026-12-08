@@ -26,9 +26,8 @@ import (
 )
 
 func Test_parseComposeContainers(t *testing.T) {
-	output := "p-web-1\tweb\tabc\tFalse\t/p/compose.resolved.json\trunning\tUp 2 minutes\n" +
-		"p-redis-1\tredis\tdef\tFalse\t/p/compose.resolved.json\texited\tExited (137) 1 second ago\n" +
-		"p-web-run-1\tweb\tabc\tTrue\t/p/compose.resolved.json\texited\tExited (0) 1 minute ago\n"
+	output := "p-web-1\tweb\tabc\t/p/compose.resolved.json\trunning\tUp 2 minutes\n" +
+		"p-redis-1\tredis\tdef\t/p/compose.resolved.json\texited\tExited (137) 1 second ago\n"
 
 	containers, err := parseComposeContainers(output)
 	assert.NoError(t, err)
@@ -37,8 +36,6 @@ func Test_parseComposeContainers(t *testing.T) {
 			State: "running", Status: "Up 2 minutes"},
 		{Name: "p-redis-1", Service: "redis", ConfigHash: "def", ConfigFiles: "/p/compose.resolved.json",
 			State: "exited", Status: "Exited (137) 1 second ago"},
-		{Name: "p-web-run-1", Service: "web", ConfigHash: "abc", OneOff: true, ConfigFiles: "/p/compose.resolved.json",
-			State: "exited", Status: "Exited (0) 1 minute ago"},
 	})
 
 	containers, err = parseComposeContainers("")
@@ -53,10 +50,8 @@ func Test_newComposeDeployedState(t *testing.T) {
 	containers := []composeContainer{
 		{Name: "p-web-1", Service: "web", ConfigHash: "hash-web"},
 		{Name: "p-web-2", Service: "web", ConfigHash: "hash-web"},
-		{Name: "p-web-run-1", Service: "web", ConfigHash: "hash-web", OneOff: true},
 		{Name: "p-redis-2", Service: "redis", ConfigHash: "hash-redis-b"},
 		{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis-a"},
-		{Name: "p-tool-run-1", Service: "tool", ConfigHash: "hash-tool", OneOff: true},
 	}
 
 	assert.Equal(t, newComposeDeployedState("sum", containers), &composeDeployedState{
@@ -101,7 +96,7 @@ func Test_Compose_deployedState(t *testing.T) {
 	assert.Equal(t, state, &composeDeployedState{})
 }
 
-func Test_Compose_compareWithoutDeployedState(t *testing.T) {
+func Test_Compose_compareWithRecordedState(t *testing.T) {
 	const checksum = "sum"
 
 	container := func(name, svc, file, state string) composeContainer {
@@ -126,17 +121,6 @@ func Test_Compose_compareWithoutDeployedState(t *testing.T) {
 			name:        "not deployed with skip restart",
 			skipRestart: true,
 			expected:    []string{},
-		},
-		{
-			name: "only one-off containers",
-			containers: []func(string) composeContainer{
-				func(dir string) composeContainer {
-					c := container("p-web-run-1", "web", dir+"/compose.yml", "exited")
-					c.OneOff = true
-					return c
-				},
-			},
-			expected: []string{"project is not deployed"},
 		},
 		{
 			name: "deployed by an earlier agent",
@@ -197,7 +181,7 @@ func Test_Compose_compareWithoutDeployedState(t *testing.T) {
 				containers = append(containers, newContainer(c.getProjectDirectory(service)))
 			}
 
-			drift, err := c.compareWithoutDeployedState(service, checksum, containers)
+			drift, err := c.compareWithRecordedState(service, checksum, containers)
 			assert.NoError(t, err)
 			assert.Equal(t, drift, tt.expected)
 
@@ -328,16 +312,6 @@ func Test_Compose_compareState(t *testing.T) {
 				running("p-old-1", "old", "hash-old"),
 			},
 			expected: []string{"container p-old-1 belongs to service old, which was not deployed"},
-		},
-		{
-			name:     "one-off containers are ignored",
-			deployed: deployedState("sum", 1),
-			containers: []composeContainer{
-				running("p-web-1", "web", "hash-web"),
-				running("p-redis-1", "redis", "hash-redis"),
-				{Name: "p-old-run-1", Service: "old", ConfigHash: "x", OneOff: true, State: "exited"},
-			},
-			expected: []string{},
 		},
 		{
 			name:     "stopped container",
