@@ -16,8 +16,25 @@ permissions:
   attestations: write # needed for provenance
 
 jobs:
+  verify-tag:
+    name: Check that the tag is on main
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Compare the tagged commit with main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          if [ "$status" != "identical" ] && [ "$status" != "behind" ]; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main (compare status: $status)"
+            exit 1
+          fi
+
   release:
     runs-on: ubuntu-latest
+    needs: verify-tag
 
     steps:
       - name: Checkout code
