@@ -17,11 +17,19 @@ RUN --mount=type=cache,target=/go \
     -o /usr/bin/qbee-agent \
     main.go
 
-# Get the openwrt rootfs
-ADD https://downloads.openwrt.org/releases/24.10.8/targets/x86/64/openwrt-24.10.8-x86-64-rootfs.tar.gz /src/rootfs.tar.gz
+# Get the openwrt rootfs.
+# downloads.openwrt.org is unreliable, so use a mirror from the official mirror list
+# (https://openwrt.org/downloads#mirrors) for both the rootfs and the opkg feeds.
+# When bumping OPENWRT_VERSION, update OPENWRT_ROOTFS_SHA256 from the release's sha256sums file.
+ARG OPENWRT_VERSION=24.10.8
+ARG OPENWRT_ROOTFS_SHA256=6c94190246a54088e3984fc0c4cbbb518972abb2b10a28e30a0c41554eea8b9d
+ARG OPENWRT_MIRROR=https://ftp.snt.utwente.nl/pub/software/openwrt
+ADD ${OPENWRT_MIRROR}/releases/${OPENWRT_VERSION}/targets/x86/64/openwrt-${OPENWRT_VERSION}-x86-64-rootfs.tar.gz /src/rootfs.tar.gz
+RUN echo "${OPENWRT_ROOTFS_SHA256}  /src/rootfs.tar.gz" | sha256sum -c -
 RUN mkdir /rootfs
 RUN tar -xz -C /rootfs -f /src/rootfs.tar.gz
 RUN rm -f /rootfs/etc/resolv.conf
+RUN sed -i "s|https://downloads.openwrt.org|${OPENWRT_MIRROR}|g" /rootfs/etc/opkg/distfeeds.conf
 
 FROM scratch
 COPY --from=builder /rootfs /
@@ -29,16 +37,26 @@ RUN mkdir -p /var/lock
 
 RUN sed -i '/^exit 0/i cat \/tmp\/resolv.conf > \/etc\/resolv.conf' /etc/rc.local
 
+# Install packages from the (mirrored) official feeds while signature checking is still
+# enabled, so the feed index is verified against the OpenWrt keys shipped in the rootfs.
+RUN opkg update
+RUN opkg install shadow-useradd shadow-su sudo bash
+
 COPY test/resources/opkg /opkg-repo
 
+# Sign the local test repo with a throwaway key so signature checking can stay enabled
+# for all feeds. The private key is discarded; only the public key is trusted.
+RUN usign -G -s /tmp/qbee-test.key -p /tmp/qbee-test.pub \
+    && gunzip -c /opkg-repo/repo/Packages.gz > /tmp/Packages \
+    && usign -S -m /tmp/Packages -s /tmp/qbee-test.key -x /opkg-repo/repo/Packages.sig \
+    && cp /tmp/qbee-test.pub "/etc/opkg/keys/$(usign -F -p /tmp/qbee-test.pub)" \
+    && rm -f /tmp/qbee-test.key /tmp/qbee-test.pub /tmp/Packages
+
 RUN echo "src/gz qbee file:///opkg-repo/repo" >> /etc/opkg/customfeeds.conf
-RUN sed -i '/option check_signature/d' /etc/opkg.conf
 
 RUN mkdir /etc/qbee && echo '{}' > /etc/qbee/qbee-agent.json
 COPY --from=builder /usr/bin/qbee-agent /usr/bin/qbee-agent
 
-RUN opkg update
-RUN opkg install shadow-useradd shadow-su sudo bash
 RUN useradd --create-home --home-dir /home/qbee-agent --shell /bin/bash qbee-agent
 COPY package/share/sudoers/99-qbee-agent /etc/sudoers.d/99-qbee-agent
 
