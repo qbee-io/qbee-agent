@@ -263,7 +263,7 @@ func writePendingMarker(marker string, files map[string]string) error {
 }
 
 // isPendingMarkerValid returns true if the marker exists and the files it recorded are still in place.
-// A marker for files which have changed since is stale: it is removed, and false is returned.
+// A marker for files which have changed since, or can no longer be read, is stale: it is removed, and false is returned.
 func isPendingMarkerValid(marker string) (bool, error) {
 	data, err := os.ReadFile(marker)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -281,12 +281,8 @@ func isPendingMarkerValid(marker string) (bool, error) {
 	}
 
 	for dst, digest := range files {
-		ready, err := isFileReady(dst, &FileMetadata{Tags: map[string]string{fileDigestSHA256Tag: digest}})
-		if err != nil {
-			return false, err
-		}
-
-		if !ready {
+		// a recorded file which can't be read is not in place either
+		if ready, err := isFileReady(dst, &FileMetadata{Tags: map[string]string{fileDigestSHA256Tag: digest}}); err != nil || !ready {
 			return false, os.Remove(marker)
 		}
 	}

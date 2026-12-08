@@ -211,6 +211,23 @@ func Test_FileDistribution_AfterCommand_StaleMarkerIgnored(t *testing.T) {
 	assert.True(t, p.marker(fileSet) == nil)
 }
 
+// A marker recording a file which can't be read, e.g. one no longer configured, is stale and doesn't block the bundle.
+func Test_FileDistribution_AfterCommand_MarkerWithUnreadableFileIgnored(t *testing.T) {
+	p := newPendingTest(t)
+	fileSet := FileSet{
+		Files:        []File{{Source: p.source("file", "v1"), Destination: p.dst("file")}},
+		AfterCommand: p.command("run"),
+	}
+
+	assert.NoError(t, os.WriteFile(p.dst("file"), []byte("v1"), 0600))
+	assert.NoError(t, os.Mkdir(p.dst("directory"), 0700))
+	assert.NoError(t, writePendingMarker(p.markerPath(fileSet), map[string]string{p.dst("directory"): sha256Hex(nil)}))
+
+	assert.NoError(t, p.execute(fileSet))
+	assert.Equal(t, len(p.runs()), 0)
+	assert.True(t, p.marker(fileSet) == nil)
+}
+
 // A marker cut short by a power failure can't be read, and is treated as pending.
 func Test_FileDistribution_AfterCommand_UnreadableMarkerRunsCommand(t *testing.T) {
 	p := newPendingTest(t)

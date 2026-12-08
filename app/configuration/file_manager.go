@@ -106,6 +106,11 @@ func withBeforeReplace(ctx context.Context, fn beforeReplaceFunc) context.Contex
 	return context.WithValue(ctx, beforeReplaceKey{}, fn)
 }
 
+// withoutBeforeReplace returns a context in which no beforeReplaceFunc is called.
+func withoutBeforeReplace(ctx context.Context) context.Context {
+	return context.WithValue(ctx, beforeReplaceKey{}, beforeReplaceFunc(nil))
+}
+
 // callBeforeReplace calls the beforeReplaceFunc set in ctx, if any.
 func callBeforeReplace(ctx context.Context, dst, digest string) error {
 	if fn, ok := ctx.Value(beforeReplaceKey{}).(beforeReplaceFunc); ok && fn != nil {
@@ -446,7 +451,7 @@ func (srv *Service) downloadTemplateFile(
 		cacheSrc = filepath.Join(srv.cacheDirectory, FileDistributionCacheDirectory, src)
 
 		// the template source in the cache is not a destination file
-		if _, err = srv.downloadFile(withBeforeReplace(ctx, nil), label, src, cacheSrc, file); err != nil {
+		if _, err = srv.downloadFile(withoutBeforeReplace(ctx), label, src, cacheSrc, file); err != nil {
 			return false, err
 		}
 	}
