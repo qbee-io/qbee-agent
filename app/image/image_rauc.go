@@ -123,6 +123,36 @@ type RaucStatus struct {
 	Slots []map[string]SlotData `json:"slots"`
 }
 
+func normalizeRaucBooted(raucInfo *RaucStatus) {
+	if raucInfo.Booted == "" {
+		return
+	}
+
+	for _, group := range raucInfo.Slots {
+		for _, slot := range group {
+			if slot.Class == "rootfs" && slot.Bootname == raucInfo.Booted {
+				return
+			}
+		}
+	}
+
+	bootname := ""
+	for _, group := range raucInfo.Slots {
+		for _, slot := range group {
+			if slot.Class != "rootfs" || slot.Device != raucInfo.Booted || slot.State != "booted" || slot.Bootname == "" {
+				continue
+			}
+			if bootname != "" {
+				return
+			}
+			bootname = slot.Bootname
+		}
+	}
+	if bootname != "" {
+		raucInfo.Booted = bootname
+	}
+}
+
 // HasRauc returns true if RAUC is installed on the system.
 func HasRauc() bool {
 	_, err := exec.LookPath("rauc")
@@ -185,5 +215,6 @@ func GetRaucStatus(ctx context.Context) (*RaucStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	normalizeRaucBooted(&raucInfo)
 	return &raucInfo, nil
 }
