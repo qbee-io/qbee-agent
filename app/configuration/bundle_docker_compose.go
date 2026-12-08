@@ -99,6 +99,7 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 	}
 
 	configuredProjects := make(map[string]Compose)
+	projects := make([]Compose, 0, len(d.Projects))
 	for _, project := range d.Projects {
 		project.Name = resolveParameters(ctx, project.Name)
 		project.File = resolveParameters(ctx, project.File)
@@ -106,6 +107,7 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 		project.PreCondition = resolveParameters(ctx, project.PreCondition)
 
 		configuredProjects[project.Name] = project
+		projects = append(projects, project)
 	}
 
 	// clean projects first to release resources
@@ -114,7 +116,7 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 		return err
 	}
 
-	for _, project := range d.Projects {
+	for _, project := range projects {
 		if !CheckCondition(ctx, project.PreCondition) {
 			continue
 		}
