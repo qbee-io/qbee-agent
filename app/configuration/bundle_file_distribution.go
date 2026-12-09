@@ -179,7 +179,13 @@ func (fd FileDistributionBundle) Execute(ctx context.Context, service *Service) 
 
 		// the after command is retried on the next run only if it didn't run to its end
 		if ranToEnd(ctx, err) {
-			if removeErr := os.Remove(marker); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			// sync the removal, so a power failure right after can't bring the marker back
+			removeErr := os.Remove(marker)
+			if removeErr == nil {
+				removeErr = syncDirectory(pendingDir)
+			}
+
+			if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 				ReportWarning(ctx, removeErr, "%s", msgWithLabel(fileSet.Label, "Unable to clear pending after command"))
 			}
 		}
