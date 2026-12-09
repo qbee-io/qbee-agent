@@ -70,8 +70,10 @@ func (p *pendingTest) execute(fileSets ...FileSet) error {
 }
 
 func (p *pendingTest) markerPath(fileSet FileSet) string {
-	name := FileDistributionBundle{FileSets: []FileSet{fileSet}}.pendingMarkerNames()[0]
-	return filepath.Join(p.srv.cacheDirectory, FileDistributionPendingDirectory, name)
+	files, err := fileSet.resolveFiles()
+	assert.NoError(p.t, err)
+
+	return filepath.Join(p.srv.cacheDirectory, FileDistributionPendingDirectory, fileSet.pendingMarkerName(p.t.Context(), files))
 }
 
 // marker returns the files recorded in the marker of fileSet, or nil if there is no marker.
@@ -300,32 +302,73 @@ func Test_FileDistribution_AfterCommand_MarkerWrittenBeforeFileReplaced(t *testi
 	})
 }
 
-func Test_pendingMarkerNames(t *testing.T) {
-	fileSet := func(command string, destinations ...string) FileSet {
-		fileSet := FileSet{AfterCommand: command}
-		for _, dst := range destinations {
-			fileSet.Files = append(fileSet.Files, File{Source: "src" + dst, Destination: dst})
-		}
-
-		return fileSet
+// A failing after command doesn't stop the remaining file sets from being distributed.
+func Test_FileDistribution_AfterCommand_FailureDoesNotBlockOtherFileSets(t *testing.T) {
+	p := newPendingTest(t)
+	failing := FileSet{
+		Files:        []File{{Source: p.source("failing", "v1"), Destination: p.dst("failing")}},
+		AfterCommand: "exit 1",
+	}
+	other := FileSet{
+		Files:        []File{{Source: p.source("other", "v1"), Destination: p.dst("other")}},
+		AfterCommand: "echo other >> " + p.dst("counter"),
 	}
 
-	names := FileDistributionBundle{FileSets: []FileSet{
-		fileSet("", "/a"),
-		fileSet("cmd", "/a", "/b"),
-		fileSet("other", "/b", "/a"),
-		fileSet("cmd", "/c"),
-	}}.pendingMarkerNames()
+	assert.True(t, p.execute(failing, other) != nil)
+	assert.Equal(t, p.runs(), []string{"other"})
+
+	// the failing after command is retried, and a new version of the other file set is still delivered
+	other.Files[0].Source = p.source("other", "v2")
+
+	assert.True(t, p.execute(failing, other) != nil)
+	assert.Equal(t, p.runs(), []string{"other", "other"})
+	assert.True(t, p.marker(failing) != nil)
+}
+
+// File sets delivering different files into the same directory have their own markers.
+func Test_FileDistribution_AfterCommand_FileSetsSharingDirectory(t *testing.T) {
+	p := newPendingTest(t)
+	dir := p.dst("dir") + "/"
+	assert.NoError(t, os.Mkdir(dir, 0700))
+
+	first := FileSet{
+		Files:        []File{{Source: p.source("first", "v1"), Destination: dir}},
+		AfterCommand: p.command("first"),
+	}
+	second := FileSet{
+		Files:        []File{{Source: p.source("second", "v1"), Destination: dir}},
+		AfterCommand: p.command("second"),
+	}
+
+	assert.NotEqual(t, p.markerPath(first), p.markerPath(second))
+
+	assert.True(t, p.execute(first, second) != nil)
+	assert.Equal(t, p.runs(), []string{"first", "second"})
+
+	// removing the first file set leaves the pending after command of the second one in place
+	p.succeedCommands()
+
+	assert.NoError(t, p.execute(second))
+	assert.Equal(t, p.runs(), []string{"first", "second", "second"})
+	assert.True(t, p.marker(first) == nil)
+	assert.True(t, p.marker(second) == nil)
+}
+
+func Test_FileSet_pendingMarkerName(t *testing.T) {
+	name := func(command string, files ...resolvedFile) string {
+		return FileSet{AfterCommand: command}.pendingMarkerName(t.Context(), files)
+	}
+
+	a := resolvedFile{source: "/src/a", destination: "/a"}
+	b := resolvedFile{source: "/src/b", destination: "/b"}
+	newA := resolvedFile{source: "/src/new-a", destination: "/a"}
 
 	// no after command, no marker
-	assert.Equal(t, names[0], "")
+	assert.Equal(t, name("", a), "")
 
-	// names depend on the destinations only, in any order; file sets with the same destinations are told apart
-	assert.Equal(t, strings.TrimSuffix(names[1], "-0"), strings.TrimSuffix(names[2], "-1"))
-	assert.NotEqual(t, names[1], names[2])
-	assert.NotEqual(t, names[1], names[3])
-
-	// a file set keeps its name wherever it is in the list
-	moved := FileDistributionBundle{FileSets: []FileSet{fileSet("cmd", "/c")}}.pendingMarkerNames()
-	assert.Equal(t, moved[0], names[3])
+	// names depend on the delivered files only, in any order
+	assert.Equal(t, name("cmd", a, b), name("other", b, a))
+	assert.Equal(t, name("cmd", a), name("cmd", newA))
+	assert.NotEqual(t, name("cmd", a), name("cmd", b))
+	assert.NotEqual(t, name("cmd", a), name("cmd", a, b))
 }
