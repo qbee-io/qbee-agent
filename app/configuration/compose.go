@@ -263,65 +263,90 @@ type composeContainer struct {
 	// ConfigFiles are the compose files the container was deployed from (comma separated).
 	ConfigFiles string
 
-	State  string
-	Status string
+	// State is the state of the container (e.g. running, exited), with the exit code of its last run.
+	State    string
+	ExitCode int
 }
 
-// composeContainerFormat is the docker ps format used to list compose containers (tab separated fields).
-var composeContainerFormat = strings.Join([]string{
-	"{{.Names}}",
-	fmt.Sprintf(`{{.Label "%s"}}`, composeServiceLabel),
-	fmt.Sprintf(`{{.Label "%s"}}`, composeConfigHashLabel),
-	fmt.Sprintf(`{{.Label "%s"}}`, composeConfigFiles),
-	"{{.State}}",
-	"{{.Status}}",
-}, "\t")
+// status describes the state of the container, e.g. "exited with code 137".
+func (c composeContainer) status() string {
+	if c.State == "exited" {
+		return fmt.Sprintf("exited with code %d", c.ExitCode)
+	}
+
+	return c.State
+}
+
+// containerInspection is the part of the `docker inspect` output used for compose containers. podman (e.g. as the
+// docker command) produces the same fields.
+type containerInspection struct {
+	Name   string `json:"Name"`
+	Config struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+	State struct {
+		Status   string `json:"Status"`
+		ExitCode int    `json:"ExitCode"`
+	} `json:"State"`
+}
 
 // listContainers returns all containers (in any state) belonging to the compose project, except one-off containers
 // (started with `docker compose run`), which are not part of the deployed project.
+//
+// The containers are read with `docker inspect`, which is plain JSON with the labels as a map, rather than with
+// templates for `docker ps --format`. Template fields differ between versions (e.g. .State requires docker 20.10 and
+// .Label requires podman 5.0), and the JSON output of `docker ps` has all labels in one comma separated string,
+// while label values can contain commas (e.g. composeConfigFiles).
 func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) {
-	cmd := []string{
+	listCommand := []string{
 		"docker",
 		"ps",
 		"--all",
+		"--quiet",
 		"--no-trunc",
 		"--filter",
 		fmt.Sprintf("label=%s=%s", composeProjectLabel, c.Name),
 		"--filter",
 		fmt.Sprintf("label=%s=False", composeOneOffLabel),
-		"--format",
-		composeContainerFormat,
 	}
 
-	output, err := utils.RunCommand(ctx, cmd)
+	output, err := utils.RunCommand(ctx, listCommand)
 	if err != nil {
 		return nil, err
 	}
 
-	return parseComposeContainers(string(output))
+	containerIDs := strings.Fields(string(output))
+	if len(containerIDs) == 0 {
+		return []composeContainer{}, nil
+	}
+
+	output, err = utils.RunCommand(ctx, append([]string{"docker", "inspect", "--type", "container"}, containerIDs...))
+	if err != nil {
+		return nil, err
+	}
+
+	return parseComposeContainers(output)
 }
 
-// parseComposeContainers parses output of docker ps using composeContainerFormat.
-func parseComposeContainers(output string) ([]composeContainer, error) {
-	containers := make([]composeContainer, 0)
+// parseComposeContainers parses the output of `docker inspect` for compose containers.
+func parseComposeContainers(output []byte) ([]composeContainer, error) {
+	var inspections []containerInspection
+	if err := json.Unmarshal(output, &inspections); err != nil {
+		return nil, fmt.Errorf("cannot parse container inspection: %w", err)
+	}
 
-	for line := range strings.SplitSeq(output, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-
-		fields := strings.Split(line, "\t")
-		if len(fields) != 6 {
-			return nil, fmt.Errorf("unexpected container listing output: %q", line)
-		}
+	containers := make([]composeContainer, 0, len(inspections))
+	for _, inspection := range inspections {
+		labels := inspection.Config.Labels
 
 		containers = append(containers, composeContainer{
-			Name:        fields[0],
-			Service:     fields[1],
-			ConfigHash:  fields[2],
-			ConfigFiles: fields[3],
-			State:       strings.ToLower(fields[4]),
-			Status:      fields[5],
+			// docker prefixes container names with a slash, podman doesn't
+			Name:        strings.TrimPrefix(inspection.Name, "/"),
+			Service:     labels[composeServiceLabel],
+			ConfigHash:  labels[composeConfigHashLabel],
+			ConfigFiles: labels[composeConfigFiles],
+			State:       strings.ToLower(inspection.State.Status),
+			ExitCode:    inspection.State.ExitCode,
 		})
 	}
 
@@ -464,6 +489,6 @@ func (c Compose) compareContainer(deployed *composeDeployedState, container comp
 		// wouldn't unpause them either: `up` fails on paused containers, or recreates them with --force-recreate.
 		return ""
 	default:
-		return fmt.Sprintf("container %s is not running (%s)", container.Name, container.Status)
+		return fmt.Sprintf("container %s is not running (%s)", container.Name, container.status())
 	}
 }
