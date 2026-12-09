@@ -92,8 +92,8 @@ func (c Compose) upCommand(service *Service) []string {
 //   - a container has a different config hash label, i.e. it was recreated with a different configuration
 //     outside the agent
 //   - a container belongs to a service that wasn't deployed (orphan)
-//   - a service has a different number of containers, e.g. a container was removed
-//   - a container is not running
+//   - a service has a different number of containers, e.g. a container was removed (not with skip_restart)
+//   - a container is not running (not with skip_restart)
 //
 // The config hash labels are compared with the labels docker compose set when deploying the project, rather than
 // with `docker compose config --hash`, as that hash can't be reproduced reliably: it ignores env_file on docker
@@ -196,8 +196,8 @@ func (c Compose) deployedStatePath(service *Service) string {
 }
 
 // loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
-// wasn't deployed by this version of the agent). A state which can't be parsed is returned as an empty state, so
-// that the project is re-applied.
+// wasn't deployed by this version of the agent, or its state was lost). A state which can't be parsed is returned as
+// an empty state, so that the project is re-applied.
 func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) {
 	data, err := os.ReadFile(c.deployedStatePath(service))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -374,7 +374,8 @@ func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChec
 // A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
 // recorded state was lost (e.g. a power loss before the state file was written to disk). Containers deployed by an
 // earlier version of the agent are adopted as the deployed state, so that upgrading the agent doesn't re-apply all
-// projects. They are still checked for their state (e.g. stopped). Other projects without a state are re-applied.
+// projects. They are still checked for their state (e.g. stopped). Other projects without a state are re-applied,
+// except projects without containers with skip_restart (see missingStateDrift).
 func (c Compose) compareWithRecordedState(
 	service *Service,
 	resolvedChecksum string,
