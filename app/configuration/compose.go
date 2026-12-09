@@ -258,16 +258,8 @@ func (c Compose) saveDeployedState(service *Service, state *composeDeployedState
 //   - after an agent upgrade, the containers deployed by the earlier agent would be adopted with the new checksum,
 //     and the changed configuration would never be applied
 //   - with skip_restart, a project without containers is not seen as drift, and would never be deployed
-//
-// Unlike the other state writes, it's synced to disk before the deployment proceeds, as losing it in a power loss
-// would leave the previous state (or none) instead of a re-apply.
 func (c Compose) recordPendingDeployment(service *Service) error {
-	data, err := json.Marshal(&composeDeployedState{})
-	if err != nil {
-		return err
-	}
-
-	return writeFileAnchoredDurable(c.deployedStatePath(service), data, 0700, 0600)
+	return c.saveDeployedState(service, &composeDeployedState{})
 }
 
 // recordDeployedState records the current containers of the project as its deployed state.
