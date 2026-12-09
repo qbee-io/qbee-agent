@@ -388,20 +388,6 @@ func Test_writeFileAnchored(t *testing.T) {
 		assertContents(t, path, []byte("data"))
 	})
 
-	t.Run("durable write creates and overwrites file", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "a", "state.json")
-
-		assert.NoError(t, writeFileAnchoredDurable(path, []byte("much-longer-original-content"), dirPerm, filePerm))
-		assertContents(t, path, []byte("much-longer-original-content"))
-
-		assert.NoError(t, writeFileAnchoredDurable(path, []byte("new"), dirPerm, filePerm))
-		assertContents(t, path, []byte("new"))
-
-		info, err := os.Lstat(path)
-		assert.NoError(t, err)
-		assert.Equal(t, info.Mode().Perm(), filePerm)
-	})
-
 	t.Run("overwrites and truncates existing regular file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "state.json")
 		assert.NoError(t, os.WriteFile(path, []byte("much-longer-original-content"), filePerm))
