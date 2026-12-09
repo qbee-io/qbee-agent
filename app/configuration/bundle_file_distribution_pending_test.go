@@ -17,12 +17,14 @@
 package configuration
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go.qbee.io/agent/app/utils/assert"
 )
@@ -321,6 +323,34 @@ func Test_FileDistribution_AfterCommand_FailureDoesNotBlockOtherFileSets(t *test
 	assert.True(t, p.execute(failing, other) != nil)
 	assert.Equal(t, p.runs(), []string{"other", "other"})
 	assert.True(t, p.marker(failing) != nil)
+}
+
+// Once an after command reaches the time limit of the run, the remaining file sets are left for the next run.
+func Test_FileDistribution_AfterCommand_TimeoutStopsRemainingFileSets(t *testing.T) {
+	p := newPendingTest(t)
+	slow := FileSet{
+		Files:        []File{{Source: p.source("slow", "v1"), Destination: p.dst("slow")}},
+		AfterCommand: "sleep 10",
+	}
+	other := FileSet{
+		Files: []File{{Source: p.source("other", "v1"), Destination: p.dst("other")}},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	err := FileDistributionBundle{FileSets: []FileSet{slow, other}}.Execute(ctx, p.srv)
+	assert.True(t, errors.Is(err, context.DeadlineExceeded))
+
+	_, err = os.Stat(p.dst("other"))
+	assert.True(t, errors.Is(err, os.ErrNotExist))
+
+	// the after command is retried on the next run, which also delivers the remaining file set
+	slow.AfterCommand = "true"
+
+	assert.NoError(t, p.execute(slow, other))
+	assert.True(t, p.marker(slow) == nil)
+	assert.NoError(t, func() error { _, err := os.Stat(p.dst("other")); return err }())
 }
 
 // File sets delivering different files into the same directory have their own markers.

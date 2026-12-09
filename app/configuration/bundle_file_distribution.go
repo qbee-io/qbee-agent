@@ -116,6 +116,11 @@ func (fd FileDistributionBundle) Execute(ctx context.Context, service *Service) 
 	var commandErrors []error
 
 	for i, fileSet := range fd.FileSets {
+		// stop replacing files once the run is cancelled, e.g. when an after command reached the time limit
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(commandErrors, err)...)
+		}
+
 		if !CheckCondition(ctx, fileSet.PreCondition) {
 			continue
 		}
