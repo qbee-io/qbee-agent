@@ -18,7 +18,6 @@ package configuration
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -29,8 +28,8 @@ import (
 	"go.qbee.io/agent/app/utils/assert"
 )
 
-// pendingTest runs file distribution with local files. Its after commands log a tag to a counter file and only
-// succeed once the flag file exists.
+// pendingTest runs file distribution with local files. Its after commands log a tag to a counter file, and are killed,
+// as by a power failure, until the flag file exists.
 type pendingTest struct {
 	t   *testing.T
 	srv *Service
@@ -55,10 +54,11 @@ func (p *pendingTest) dst(name string) string {
 }
 
 func (p *pendingTest) command(tag string) string {
-	return "echo " + tag + " >> " + p.dst("counter") + " && test -f " + p.dst("flag")
+	return "echo " + tag + " >> " + p.dst("counter") + "; test -f " + p.dst("flag") + " || kill -9 $$"
 }
 
-func (p *pendingTest) succeedCommands() {
+// completeCommands lets the after commands run to their end.
+func (p *pendingTest) completeCommands() {
 	assert.NoError(p.t, os.WriteFile(p.dst("flag"), nil, 0600))
 }
 
@@ -76,43 +76,50 @@ func (p *pendingTest) markerPath(fileSet FileSet) string {
 	return filepath.Join(p.srv.cacheDirectory, FileDistributionPendingDirectory, name)
 }
 
-// marker returns the files recorded in the marker of fileSet, or nil if there is no marker.
-func (p *pendingTest) marker(fileSet FileSet) map[string]string {
-	data, err := os.ReadFile(p.markerPath(fileSet))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-
-	var files map[string]string
-	assert.NoError(p.t, err)
-	assert.NoError(p.t, json.Unmarshal(data, &files))
-
-	return files
+// pending returns true if the after command of fileSet is pending.
+func (p *pendingTest) pending(fileSet FileSet) bool {
+	_, err := os.Stat(p.markerPath(fileSet))
+	return err == nil
 }
 
-func Test_FileDistribution_AfterCommand_RetriedUntilSuccessful(t *testing.T) {
+func Test_FileDistribution_AfterCommand_RunAgainUntilRunToEnd(t *testing.T) {
 	p := newPendingTest(t)
 	fileSet := FileSet{
 		Files:        []File{{Source: p.source("file", "v1"), Destination: p.dst("file")}},
 		AfterCommand: p.command("run"),
 	}
 
-	// the file is replaced, but the after command fails
+	// the file is replaced, but the after command is killed
 	assert.True(t, p.execute(fileSet) != nil)
-	assert.Equal(t, p.marker(fileSet), map[string]string{p.dst("file"): sha256Hex([]byte("v1"))})
+	assert.True(t, p.pending(fileSet))
 
-	// the file is in place, but the after command is retried
+	// the file is in place, but the after command is run again
 	assert.True(t, p.execute(fileSet) != nil)
 
-	p.succeedCommands()
+	p.completeCommands()
 
 	assert.NoError(t, p.execute(fileSet))
 	assert.Equal(t, p.runs(), []string{"run", "run", "run"})
-	assert.True(t, p.marker(fileSet) == nil)
+	assert.True(t, !p.pending(fileSet))
 
-	// once successful, the after command only runs again when files change
+	// once run to its end, the after command only runs again when files change
 	assert.NoError(t, p.execute(fileSet))
 	assert.Equal(t, len(p.runs()), 3)
+}
+
+// An after command which runs to its end and fails is reported, but not run again.
+func Test_FileDistribution_AfterCommand_FailedNotRunAgain(t *testing.T) {
+	p := newPendingTest(t)
+	fileSet := FileSet{
+		Files:        []File{{Source: p.source("file", "v1"), Destination: p.dst("file")}},
+		AfterCommand: "echo run >> " + p.dst("counter") + "; exit 1",
+	}
+
+	assert.True(t, p.execute(fileSet) != nil)
+	assert.True(t, !p.pending(fileSet))
+
+	assert.NoError(t, p.execute(fileSet))
+	assert.Equal(t, p.runs(), []string{"run"})
 }
 
 // As after an agent upgrade: the file is in place and there is no marker, so nothing runs.
@@ -132,7 +139,7 @@ func Test_FileDistribution_AfterCommand_NotRunWhenFilesAlreadyInPlace(t *testing
 // A failure between replacing two files of a file set leaves a marker for the file already replaced.
 func Test_FileDistribution_AfterCommand_InterruptedBetweenFiles(t *testing.T) {
 	p := newPendingTest(t)
-	p.succeedCommands()
+	p.completeCommands()
 
 	fileSet := FileSet{
 		Files: []File{
@@ -144,16 +151,16 @@ func Test_FileDistribution_AfterCommand_InterruptedBetweenFiles(t *testing.T) {
 
 	assert.True(t, p.execute(fileSet) != nil)
 	assert.Equal(t, len(p.runs()), 0)
-	assert.Equal(t, p.marker(fileSet), map[string]string{p.dst("file1"): sha256Hex([]byte("v1"))})
+	assert.True(t, p.pending(fileSet))
 
 	fileSet.Files[1].Source = p.source("file2", "v1")
 
 	assert.NoError(t, p.execute(fileSet))
 	assert.Equal(t, p.runs(), []string{"run"})
-	assert.True(t, p.marker(fileSet) == nil)
+	assert.True(t, !p.pending(fileSet))
 }
 
-// The marker records the rendered template, not the template source downloaded to the cache.
+// Templates make the after command pending too.
 func Test_FileDistribution_AfterCommand_Template(t *testing.T) {
 	p := newPendingTest(t)
 	fileSet := FileSet{
@@ -163,9 +170,9 @@ func Test_FileDistribution_AfterCommand_Template(t *testing.T) {
 	}
 
 	assert.True(t, p.execute(fileSet) != nil)
-	assert.Equal(t, p.marker(fileSet), map[string]string{p.dst("file"): sha256Hex([]byte("rendered"))})
+	assert.True(t, p.pending(fileSet))
 
-	p.succeedCommands()
+	p.completeCommands()
 
 	assert.NoError(t, p.execute(fileSet))
 	assert.Equal(t, p.runs(), []string{"run", "run"})
@@ -186,67 +193,15 @@ func Test_FileDistribution_AfterCommand_ConfigChangedWhilePending(t *testing.T) 
 	fileSet.AfterCommand = p.command("v2")
 
 	assert.True(t, p.execute(fileSet) != nil)
-	assert.Equal(t, p.marker(fileSet), map[string]string{p.dst("file"): sha256Hex([]byte("v2"))})
+	assert.True(t, p.pending(fileSet))
 
 	// only the after command changes: the file is in place, the new after command runs
 	fileSet.AfterCommand = p.command("v3")
-	p.succeedCommands()
+	p.completeCommands()
 
 	assert.NoError(t, p.execute(fileSet))
 	assert.Equal(t, p.runs(), []string{"v1", "v2", "v3"})
-	assert.True(t, p.marker(fileSet) == nil)
-}
-
-// A marker which no longer matches the files, e.g. left behind while the bundle was disabled, is ignored.
-func Test_FileDistribution_AfterCommand_StaleMarkerIgnored(t *testing.T) {
-	p := newPendingTest(t)
-	fileSet := FileSet{
-		Files:        []File{{Source: p.source("file", "v2"), Destination: p.dst("file")}},
-		AfterCommand: p.command("run"),
-	}
-
-	assert.NoError(t, os.WriteFile(p.dst("file"), []byte("v2"), 0600))
-	assert.NoError(t, writePendingMarker(p.markerPath(fileSet), map[string]string{p.dst("file"): sha256Hex([]byte("v1"))}))
-
-	assert.NoError(t, p.execute(fileSet))
-	assert.Equal(t, len(p.runs()), 0)
-	assert.True(t, p.marker(fileSet) == nil)
-}
-
-// A marker recording a file which can't be read, e.g. one no longer configured, is stale and doesn't block the bundle.
-func Test_FileDistribution_AfterCommand_MarkerWithUnreadableFileIgnored(t *testing.T) {
-	p := newPendingTest(t)
-	fileSet := FileSet{
-		Files:        []File{{Source: p.source("file", "v1"), Destination: p.dst("file")}},
-		AfterCommand: p.command("run"),
-	}
-
-	assert.NoError(t, os.WriteFile(p.dst("file"), []byte("v1"), 0600))
-	assert.NoError(t, os.Mkdir(p.dst("directory"), 0700))
-	assert.NoError(t, writePendingMarker(p.markerPath(fileSet), map[string]string{p.dst("directory"): sha256Hex(nil)}))
-
-	assert.NoError(t, p.execute(fileSet))
-	assert.Equal(t, len(p.runs()), 0)
-	assert.True(t, p.marker(fileSet) == nil)
-}
-
-// A marker cut short by a power failure can't be read, and is treated as pending.
-func Test_FileDistribution_AfterCommand_UnreadableMarkerRunsCommand(t *testing.T) {
-	p := newPendingTest(t)
-	p.succeedCommands()
-
-	fileSet := FileSet{
-		Files:        []File{{Source: p.source("file", "v1"), Destination: p.dst("file")}},
-		AfterCommand: p.command("run"),
-	}
-
-	assert.NoError(t, os.WriteFile(p.dst("file"), []byte("v1"), 0600))
-	assert.NoError(t, os.MkdirAll(filepath.Dir(p.markerPath(fileSet)), 0700))
-	assert.NoError(t, os.WriteFile(p.markerPath(fileSet), nil, 0600))
-
-	assert.NoError(t, p.execute(fileSet))
-	assert.Equal(t, p.runs(), []string{"run"})
-	assert.True(t, p.marker(fileSet) == nil)
+	assert.True(t, !p.pending(fileSet))
 }
 
 // Markers of removed file sets are removed, those of file sets skipped by their pre-condition are kept.
@@ -263,26 +218,28 @@ func Test_FileDistribution_AfterCommand_MarkersOfRemovedFileSetsArePruned(t *tes
 
 	assert.True(t, p.execute(removed) != nil)
 	assert.True(t, p.execute(skipped, removed) != nil)
-	assert.True(t, p.marker(removed) != nil)
-	assert.True(t, p.marker(skipped) != nil)
+	assert.True(t, p.pending(removed))
+	assert.True(t, p.pending(skipped))
 
 	skipped.PreCondition = "false"
 
 	assert.NoError(t, p.execute(skipped))
-	assert.True(t, p.marker(removed) == nil)
-	assert.True(t, p.marker(skipped) != nil)
+	assert.True(t, !p.pending(removed))
+	assert.True(t, p.pending(skipped))
 }
 
 func Test_FileDistribution_AfterCommand_MarkerWrittenBeforeFileReplaced(t *testing.T) {
 	p := newPendingTest(t)
 	errMarker := errors.New("cannot write marker")
 
-	var calls []string
-	ctx := withBeforeReplace(t.Context(), func(dst, digest string) error {
-		_, err := os.Stat(dst)
-		assert.True(t, errors.Is(err, os.ErrNotExist))
+	calls := 0
+	ctx := withBeforeReplace(t.Context(), func() error {
+		for _, dst := range []string{p.dst("file"), p.dst("template")} {
+			_, err := os.Stat(dst)
+			assert.True(t, errors.Is(err, os.ErrNotExist))
+		}
 
-		calls = append(calls, dst+":"+digest)
+		calls++
 
 		return errMarker
 	})
@@ -296,37 +253,11 @@ func Test_FileDistribution_AfterCommand_MarkerWrittenBeforeFileReplaced(t *testi
 	assert.True(t, errors.Is(err, errMarker))
 	assert.False(t, created)
 
-	assert.Equal(t, calls, []string{
-		p.dst("file") + ":" + sha256Hex([]byte("v1")),
-		p.dst("template") + ":" + sha256Hex([]byte("v1")),
-	})
+	assert.Equal(t, calls, 2)
 }
 
-// A failing after command doesn't stop the remaining file sets from being distributed.
-func Test_FileDistribution_AfterCommand_FailureDoesNotBlockOtherFileSets(t *testing.T) {
-	p := newPendingTest(t)
-	failing := FileSet{
-		Files:        []File{{Source: p.source("failing", "v1"), Destination: p.dst("failing")}},
-		AfterCommand: "exit 1",
-	}
-	other := FileSet{
-		Files:        []File{{Source: p.source("other", "v1"), Destination: p.dst("other")}},
-		AfterCommand: "echo other >> " + p.dst("counter"),
-	}
-
-	assert.True(t, p.execute(failing, other) != nil)
-	assert.Equal(t, p.runs(), []string{"other"})
-
-	// the failing after command is retried, and a new version of the other file set is still delivered
-	other.Files[0].Source = p.source("other", "v2")
-
-	assert.True(t, p.execute(failing, other) != nil)
-	assert.Equal(t, p.runs(), []string{"other", "other"})
-	assert.True(t, p.marker(failing) != nil)
-}
-
-// Once an after command reaches the time limit of the run, the remaining file sets are left for the next run.
-func Test_FileDistribution_AfterCommand_TimeoutStopsRemainingFileSets(t *testing.T) {
+// An after command cancelled at the time limit of the run is run again on the next run, as are the remaining file sets.
+func Test_FileDistribution_AfterCommand_CancelledRunAgain(t *testing.T) {
 	p := newPendingTest(t)
 	slow := FileSet{
 		Files:        []File{{Source: p.source("slow", "v1"), Destination: p.dst("slow")}},
@@ -340,16 +271,18 @@ func Test_FileDistribution_AfterCommand_TimeoutStopsRemainingFileSets(t *testing
 	defer cancel()
 
 	err := FileDistributionBundle{FileSets: []FileSet{slow, other}}.Execute(ctx, p.srv)
-	assert.True(t, errors.Is(err, context.DeadlineExceeded))
+	assert.True(t, err != nil)
+
+	assert.True(t, p.pending(slow))
 
 	_, err = os.Stat(p.dst("other"))
 	assert.True(t, errors.Is(err, os.ErrNotExist))
 
-	// the after command is retried on the next run, which also delivers the remaining file set
+	// the after command is run again on the next run, which also delivers the remaining file set
 	slow.AfterCommand = "true"
 
 	assert.NoError(t, p.execute(slow, other))
-	assert.True(t, p.marker(slow) == nil)
+	assert.True(t, !p.pending(slow))
 	assert.NoError(t, func() error { _, err := os.Stat(p.dst("other")); return err }())
 }
 
@@ -371,15 +304,16 @@ func Test_FileDistribution_AfterCommand_FileSetsSharingDirectory(t *testing.T) {
 	assert.NotEqual(t, p.markerPath(first), p.markerPath(second))
 
 	assert.True(t, p.execute(first, second) != nil)
+	assert.True(t, p.execute(second, first) != nil)
 	assert.Equal(t, p.runs(), []string{"first", "second"})
 
 	// removing the first file set leaves the pending after command of the second one in place
-	p.succeedCommands()
+	p.completeCommands()
 
 	assert.NoError(t, p.execute(second))
 	assert.Equal(t, p.runs(), []string{"first", "second", "second"})
-	assert.True(t, p.marker(first) == nil)
-	assert.True(t, p.marker(second) == nil)
+	assert.True(t, !p.pending(first))
+	assert.True(t, !p.pending(second))
 }
 
 // File sets delivering exactly the same files have their own markers, so one can't clear the other's.
@@ -389,11 +323,19 @@ func Test_FileDistribution_AfterCommand_FileSetsWithSameFiles(t *testing.T) {
 	first := FileSet{Files: files, AfterCommand: p.command("first")}
 	second := FileSet{Files: files, AfterCommand: "echo second >> " + p.dst("counter")}
 
-	// the first file set replaces the file, its after command fails; the second one finds the file in place
+	// the first file set replaces the file and its after command is killed
 	assert.True(t, p.execute(first, second) != nil)
 	assert.Equal(t, p.runs(), []string{"first"})
 
-	p.succeedCommands()
+	// while the first file set is skipped, the second one finds the file in place and has nothing pending
+	first.PreCondition = "false"
+
+	assert.NoError(t, p.execute(first, second))
+	assert.Equal(t, p.runs(), []string{"first"})
+
+	// so the first after command is still pending once the first file set is no longer skipped
+	first.PreCondition = ""
+	p.completeCommands()
 
 	assert.NoError(t, p.execute(first, second))
 	assert.Equal(t, p.runs(), []string{"first", "first"})
@@ -402,7 +344,7 @@ func Test_FileDistribution_AfterCommand_FileSetsWithSameFiles(t *testing.T) {
 // A file set can deliver into a directory created by one of its own earlier files.
 func Test_FileDistribution_DirectoryCreatedByEarlierFile(t *testing.T) {
 	p := newPendingTest(t)
-	p.succeedCommands()
+	p.completeCommands()
 
 	fileSet := FileSet{
 		Files: []File{

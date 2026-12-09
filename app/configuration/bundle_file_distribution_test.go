@@ -202,7 +202,8 @@ func Test_FileDistributionBundle_AfterCommand_RetriedOnNextRun(t *testing.T) {
 						Files: []configuration.File{
 							{Source: localFileRef, Destination: destFile},
 						},
-						AfterCommand: "test -f " + flagFile + " && echo -n done > " + resultFile,
+						// the after command is killed, as by a power failure, until the flag file exists
+						AfterCommand: "test -f " + flagFile + " || kill -9 $$; echo -n done > " + resultFile,
 					},
 				},
 			},
@@ -213,7 +214,7 @@ func Test_FileDistributionBundle_AfterCommand_RetriedOnNextRun(t *testing.T) {
 
 	expectedReports := []string{
 		fmt.Sprintf("[INFO] Successfully downloaded file %[1]s to %s", localFileRef, destFile),
-		"[ERR] After command failed: exit status 1",
+		"[ERR] After command failed: signal: killed",
 	}
 	assert.Equal(t, reports, expectedReports)
 
@@ -225,7 +226,7 @@ func Test_FileDistributionBundle_AfterCommand_RetriedOnNextRun(t *testing.T) {
 	output := r.MustExec("cat", resultFile)
 	assert.Equal(t, string(output), "done")
 
-	// once the after command succeeded, it is not run again for unchanged files
+	// once the after command ran to its end, it is not run again for unchanged files
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, agentConfig)
 	assert.Equal(t, len(reports), 0)
 }

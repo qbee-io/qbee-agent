@@ -95,9 +95,8 @@ func (md *FileMetadata) SHA256() string {
 	return md.Tags[fileDigestSHA256Tag]
 }
 
-// beforeReplaceFunc is called right before a file is replaced with new contents having the given SHA256 digest.
-// If it returns an error, the file is left untouched.
-type beforeReplaceFunc func(dst, digest string) error
+// beforeReplaceFunc is called right before a file is replaced. If it returns an error, the file is left untouched.
+type beforeReplaceFunc func() error
 
 type beforeReplaceKey struct{}
 
@@ -112,9 +111,9 @@ func withoutBeforeReplace(ctx context.Context) context.Context {
 }
 
 // callBeforeReplace calls the beforeReplaceFunc set in ctx, if any.
-func callBeforeReplace(ctx context.Context, dst, digest string) error {
+func callBeforeReplace(ctx context.Context) error {
 	if fn, ok := ctx.Value(beforeReplaceKey{}).(beforeReplaceFunc); ok && fn != nil {
-		return fn(dst, digest)
+		return fn()
 	}
 
 	return nil
@@ -222,7 +221,7 @@ func (srv *Service) downloadMetadataCompare(ctx context.Context, label, src, dst
 		return false, fmt.Errorf("downloaded file is incomplete or has invalid contents")
 	}
 
-	if err = callBeforeReplace(ctx, dst, fileMetadata.SHA256()); err != nil {
+	if err = callBeforeReplace(ctx); err != nil {
 		return false, err
 	}
 
@@ -477,7 +476,7 @@ func (srv *Service) downloadTemplateFile(
 		return false, fmt.Errorf("error determining local fs data: %w", err)
 	}
 
-	if err = callBeforeReplace(ctx, dst, sha256digest); err != nil {
+	if err = callBeforeReplace(ctx); err != nil {
 		return false, err
 	}
 
