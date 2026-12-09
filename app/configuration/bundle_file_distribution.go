@@ -164,8 +164,14 @@ func (fd FileDistributionBundle) Execute(ctx context.Context, service *Service) 
 
 		// without changes, the after command only runs if it didn't run to its end before
 		if !anythingChanged {
-			if _, err := os.Stat(marker); errors.Is(err, fs.ErrNotExist) {
+			_, err := os.Stat(marker)
+			if errors.Is(err, fs.ErrNotExist) {
 				continue
+			}
+
+			if err != nil {
+				ReportError(ctx, err, "%s", msgWithLabel(fileSet.Label, "Unable to check for pending after command"))
+				return err
 			}
 		}
 

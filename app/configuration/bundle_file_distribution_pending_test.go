@@ -204,6 +204,23 @@ func Test_FileDistribution_AfterCommand_ConfigChangedWhilePending(t *testing.T) 
 	assert.True(t, !p.pending(fileSet))
 }
 
+// A marker which can't be checked is reported, rather than taken as a pending after command.
+func Test_FileDistribution_AfterCommand_MarkerCheckFailed(t *testing.T) {
+	p := newPendingTest(t)
+	p.completeCommands()
+
+	fileSet := FileSet{
+		Files:        []File{{Source: p.source("file", "v1"), Destination: p.dst("file")}},
+		AfterCommand: p.command("run"),
+	}
+
+	assert.NoError(t, os.WriteFile(p.dst("file"), []byte("v1"), 0600))
+	assert.NoError(t, os.WriteFile(filepath.Join(p.srv.cacheDirectory, FileDistributionPendingDirectory), nil, 0600))
+
+	assert.True(t, p.execute(fileSet) != nil)
+	assert.Equal(t, len(p.runs()), 0)
+}
+
 // Markers of removed file sets are removed, those of file sets skipped by their pre-condition are kept.
 func Test_FileDistribution_AfterCommand_MarkersOfRemovedFileSetsArePruned(t *testing.T) {
 	p := newPendingTest(t)
