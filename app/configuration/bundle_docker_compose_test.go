@@ -507,6 +507,11 @@ func testComposeStateDrift(t *testing.T, composeVersion string) {
 	env := r.MustExec("docker", "inspect", "--format", "{{.Config.Env}}", project+"-web-1")
 	assert.True(t, strings.Contains(string(env), "ESCAPED=pa$word"))
 
+	// the resolved compose file contains the env_file contents, which may be secrets
+	projectDirectory := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
+	resolvedPerms := r.MustExec("stat", "--format", "%a", projectDirectory+"/compose.resolved.json")
+	assert.Equal(t, strings.TrimSpace(string(resolvedPerms)), "600")
+
 	// running state matches the deployed configuration, so nothing should happen
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 	assert.Empty(t, reports)
@@ -633,6 +638,52 @@ func Test_ComposeMissingEnvFile(t *testing.T) {
 			assert.True(t, strings.HasPrefix(reports[1], "[ERR] Cannot resolve compose file for project "+project))
 
 			r.CreateFileWithPerms("/docker-compose/app.env", []byte("DEBUG=1\n"), 0644)
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Equal(t, reports, []string{
+				"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+				"[INFO] Started compose project " + project,
+			})
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Empty(t, reports)
+		})
+	}
+}
+
+// Test_ComposeFailedDeployment verifies that a deployment which failed in `docker compose up` is retried, even with
+// skip_restart and without changes to the compose file, until it succeeds.
+func Test_ComposeFailedDeployment(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			r := runner.New(t)
+			useComposeVersion(t, r, version)
+
+			const project = "project-failed"
+			const network = "qbee-test-compose-external"
+			defer func() {
+				r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+				_, _ = r.Exec("docker", "network", "rm", network)
+			}()
+
+			config := newComposeTestConfig(configuration.Compose{
+				Name:        project,
+				File:        "file:///docker-compose/compose-external-network.yml",
+				SkipRestart: true,
+			})
+
+			// the external network doesn't exist, so the deployment fails
+			reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 2)
+			assert.HasPrefix(t, reports[1], "[ERR] Cannot start compose project "+project)
+
+			// the deployment is retried, although the compose file didn't change and skip_restart is set
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 2)
+			assert.Equal(t, reports[0], "[WARN] Compose project "+project+" is not in the desired state. Re-applying project")
+			assert.HasPrefix(t, reports[1], "[ERR] Cannot start compose project "+project)
+
+			r.MustExec("docker", "network", "create", network)
 
 			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 			assert.Equal(t, reports, []string{
