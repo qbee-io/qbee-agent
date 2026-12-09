@@ -26,24 +26,58 @@ import (
 )
 
 func Test_parseComposeContainers(t *testing.T) {
-	output := "p-web-1\tweb\tabc\t/p/compose.resolved.json\trunning\tUp 2 minutes\n" +
-		"p-redis-1\tredis\tdef\t/p/compose.resolved.json\texited\tExited (137) 1 second ago\n"
+	// trimmed output of docker inspect (docker 29.10.1)
+	dockerOutput := `[{
+		"Id": "4f2a",
+		"Name": "/p-web-1",
+		"State": {"Status": "running", "Running": true, "ExitCode": 0},
+		"Config": {"Image": "nginx:alpine", "Labels": {
+			"com.docker.compose.project": "p",
+			"com.docker.compose.service": "web",
+			"com.docker.compose.config-hash": "abc",
+			"com.docker.compose.oneoff": "False",
+			"com.docker.compose.project.config_files": "/p/a.yml,/p/b.yml"
+		}}
+	}, {
+		"Id": "9c1d",
+		"Name": "/p-redis-1",
+		"State": {"Status": "exited", "Running": false, "ExitCode": 137},
+		"Config": {"Labels": {"com.docker.compose.service": "redis", "com.docker.compose.config-hash": "def"}}
+	}]`
 
-	containers, err := parseComposeContainers(output)
+	containers, err := parseComposeContainers([]byte(dockerOutput))
 	assert.NoError(t, err)
 	assert.Equal(t, containers, []composeContainer{
-		{Name: "p-web-1", Service: "web", ConfigHash: "abc", ConfigFiles: "/p/compose.resolved.json",
-			State: "running", Status: "Up 2 minutes"},
-		{Name: "p-redis-1", Service: "redis", ConfigHash: "def", ConfigFiles: "/p/compose.resolved.json",
-			State: "exited", Status: "Exited (137) 1 second ago"},
+		{Name: "p-web-1", Service: "web", ConfigHash: "abc", ConfigFiles: "/p/a.yml,/p/b.yml", State: "running"},
+		{Name: "p-redis-1", Service: "redis", ConfigHash: "def", State: "exited", ExitCode: 137},
 	})
 
-	containers, err = parseComposeContainers("")
-	assert.NoError(t, err)
-	assert.Length(t, containers, 0)
+	// trimmed output of podman inspect (podman 4.3.1), which doesn't prefix names with a slash
+	podmanOutput := `[{
+		"Id": "7e3b",
+		"Name": "p-web-1",
+		"State": {"OciVersion": "1.0.2", "Status": "created", "Running": false, "ExitCode": 0},
+		"Config": {"Labels": {"com.docker.compose.service": "web", "com.docker.compose.config-hash": "abc"}}
+	}]`
 
-	_, err = parseComposeContainers("too\tfew\tfields\n")
+	containers, err = parseComposeContainers([]byte(podmanOutput))
+	assert.NoError(t, err)
+	assert.Equal(t, containers, []composeContainer{
+		{Name: "p-web-1", Service: "web", ConfigHash: "abc", State: "created"},
+	})
+
+	// containers without labels
+	containers, err = parseComposeContainers([]byte(`[{"Name": "/p-web-1", "State": {"Status": "running"}}]`))
+	assert.NoError(t, err)
+	assert.Equal(t, containers, []composeContainer{{Name: "p-web-1", State: "running"}})
+
+	_, err = parseComposeContainers([]byte("p-web-1\tweb\n"))
 	assert.NotEmpty(t, err)
+}
+
+func Test_composeContainer_status(t *testing.T) {
+	assert.Equal(t, composeContainer{State: "exited", ExitCode: 137}.status(), "exited with code 137")
+	assert.Equal(t, composeContainer{State: "created"}.status(), "created")
 }
 
 func Test_newComposeDeployedState(t *testing.T) {
@@ -101,7 +135,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 
 	container := func(name, svc, file, state string) composeContainer {
 		return composeContainer{
-			Name: name, Service: svc, ConfigHash: "hash-" + svc, ConfigFiles: file, State: state, Status: state,
+			Name: name, Service: svc, ConfigHash: "hash-" + svc, ConfigFiles: file, State: state,
 		}
 	}
 
@@ -138,7 +172,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			containers: []func(string) composeContainer{
 				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "exited") },
 			},
-			expected: []string{"container p-web-1 is not running (exited)"},
+			expected: []string{"container p-web-1 is not running (exited with code 0)"},
 			adopted:  true,
 		},
 		{
@@ -199,7 +233,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 
 func Test_Compose_compareState(t *testing.T) {
 	running := func(name, svc, hash string) composeContainer {
-		return composeContainer{Name: name, Service: svc, ConfigHash: hash, State: "running", Status: "Up"}
+		return composeContainer{Name: name, Service: svc, ConfigHash: hash, State: "running"}
 	}
 
 	deployedState := func(checksum string, webContainers int) *composeDeployedState {
@@ -318,16 +352,16 @@ func Test_Compose_compareState(t *testing.T) {
 			deployed: deployedState("sum", 1),
 			containers: []composeContainer{
 				running("p-web-1", "web", "hash-web"),
-				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "exited", Status: "Exited (137)"},
+				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "exited", ExitCode: 137},
 			},
-			expected: []string{"container p-redis-1 is not running (Exited (137))"},
+			expected: []string{"container p-redis-1 is not running (exited with code 137)"},
 		},
 		{
 			name:     "paused container",
 			deployed: deployedState("sum", 1),
 			containers: []composeContainer{
 				running("p-web-1", "web", "hash-web"),
-				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "paused", Status: "Up 2 minutes (Paused)"},
+				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "paused"},
 			},
 			expected: []string{},
 		},
@@ -337,7 +371,7 @@ func Test_Compose_compareState(t *testing.T) {
 			deployed:    deployedState("sum", 1),
 			containers: []composeContainer{
 				running("p-web-1", "web", "hash-web"),
-				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "exited", Status: "Exited (137)"},
+				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "exited", ExitCode: 137},
 			},
 			expected: []string{},
 		},
@@ -355,7 +389,7 @@ func Test_Compose_compareState(t *testing.T) {
 			skipRestart: true,
 			deployed:    deployedState("old-sum", 1),
 			containers: []composeContainer{
-				{Name: "p-web-1", Service: "web", ConfigHash: "other-hash", State: "exited", Status: "Exited (0)"},
+				{Name: "p-web-1", Service: "web", ConfigHash: "other-hash", State: "exited"},
 			},
 			expected: []string{
 				"compose configuration changed since the project was deployed",
