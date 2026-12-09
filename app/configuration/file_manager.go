@@ -652,6 +652,17 @@ func createFile(path string, fileCreateData *fileCreateData, permission os.FileM
 // component nor the destination file can be swapped for a symlink to redirect the write (CWE-59,
 // CWE-367). Used for agent-managed state files whose directory may not exist yet.
 func writeFileAnchored(path string, data []byte, dirPermission, filePermission os.FileMode) error {
+	return writeFileAnchoredWithSync(path, data, dirPermission, filePermission, false)
+}
+
+// writeFileAnchoredDurable is like writeFileAnchored, but it also syncs the file and its directory to disk before
+// returning, so that the write survives a power loss.
+func writeFileAnchoredDurable(path string, data []byte, dirPermission, filePermission os.FileMode) error {
+	return writeFileAnchoredWithSync(path, data, dirPermission, filePermission, true)
+}
+
+// writeFileAnchoredWithSync implements writeFileAnchored and writeFileAnchoredDurable.
+func writeFileAnchoredWithSync(path string, data []byte, dirPermission, filePermission os.FileMode, sync bool) error {
 	dirPath := filepath.Dir(path)
 	name := filepath.Base(path)
 
@@ -691,6 +702,9 @@ func writeFileAnchored(path string, data []byte, dirPermission, filePermission o
 	}
 
 	_, writeErr := file.Write(data)
+	if writeErr == nil && sync {
+		writeErr = file.Sync()
+	}
 	closeErr := file.Close()
 	if writeErr != nil {
 		return fmt.Errorf("error writing file %s: %w", path, writeErr)
@@ -699,7 +713,25 @@ func writeFileAnchored(path string, data []byte, dirPermission, filePermission o
 		return fmt.Errorf("error closing file %s: %w", path, closeErr)
 	}
 
+	// the directory entry of a newly created file is only durable once the directory is synced
+	if sync {
+		if err := syncRootDirectory(root); err != nil {
+			return fmt.Errorf("error syncing directory of %s: %w", path, err)
+		}
+	}
+
 	return nil
+}
+
+// syncRootDirectory syncs the directory of root to disk.
+func syncRootDirectory(root *os.Root) error {
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
+	return dir.Sync()
 }
 
 // isFileReady returns true if provided file exists and has expected contents.
