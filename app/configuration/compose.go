@@ -277,17 +277,37 @@ func (c composeContainer) status() string {
 	return c.State
 }
 
-// containerInspection is the part of the `docker inspect` output used for compose containers. podman (e.g. as the
-// docker command) produces the same fields.
-type containerInspection struct {
-	Name   string `json:"Name"`
-	Config struct {
-		Labels map[string]string `json:"Labels"`
-	} `json:"Config"`
-	State struct {
-		Status   string `json:"Status"`
-		ExitCode int    `json:"ExitCode"`
-	} `json:"State"`
+// UnmarshalJSON reads the container from the output of `docker inspect`, which podman (e.g. as the docker command)
+// produces in the same format.
+func (c *composeContainer) UnmarshalJSON(data []byte) error {
+	var inspection struct {
+		Name   string `json:"Name"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+		State struct {
+			Status   string `json:"Status"`
+			ExitCode int    `json:"ExitCode"`
+		} `json:"State"`
+	}
+
+	if err := json.Unmarshal(data, &inspection); err != nil {
+		return err
+	}
+
+	labels := inspection.Config.Labels
+
+	*c = composeContainer{
+		// docker prefixes container names with a slash, podman doesn't
+		Name:        strings.TrimPrefix(inspection.Name, "/"),
+		Service:     labels[composeServiceLabel],
+		ConfigHash:  labels[composeConfigHashLabel],
+		ConfigFiles: labels[composeConfigFiles],
+		State:       strings.ToLower(inspection.State.Status),
+		ExitCode:    inspection.State.ExitCode,
+	}
+
+	return nil
 }
 
 // listContainers returns all containers (in any state) belonging to the compose project, except one-off containers
@@ -328,26 +348,11 @@ func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error)
 	return parseComposeContainers(output)
 }
 
-// parseComposeContainers parses the output of `docker inspect` for compose containers.
+// parseComposeContainers parses the output of `docker inspect` for compose containers (see UnmarshalJSON).
 func parseComposeContainers(output []byte) ([]composeContainer, error) {
-	var inspections []containerInspection
-	if err := json.Unmarshal(output, &inspections); err != nil {
+	containers := make([]composeContainer, 0)
+	if err := json.Unmarshal(output, &containers); err != nil {
 		return nil, fmt.Errorf("cannot parse container inspection: %w", err)
-	}
-
-	containers := make([]composeContainer, 0, len(inspections))
-	for _, inspection := range inspections {
-		labels := inspection.Config.Labels
-
-		containers = append(containers, composeContainer{
-			// docker prefixes container names with a slash, podman doesn't
-			Name:        strings.TrimPrefix(inspection.Name, "/"),
-			Service:     labels[composeServiceLabel],
-			ConfigHash:  labels[composeConfigHashLabel],
-			ConfigFiles: labels[composeConfigFiles],
-			State:       strings.ToLower(inspection.State.Status),
-			ExitCode:    inspection.State.ExitCode,
-		})
 	}
 
 	return containers, nil
