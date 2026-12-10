@@ -144,5 +144,10 @@ nfpms:
           preremove: package/install-scripts/prerm-deb
 
 release:
+  # The release stays a draft until the publish job of the release workflow,
+  # which runs after the install tests: a published release cannot be changed
+  # when release immutability is enabled.
+  draft: true
+  replace_existing_draft: true
   prerelease: true
   make_latest: false
