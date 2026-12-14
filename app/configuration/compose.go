@@ -437,7 +437,9 @@ func (c Compose) compareWithRecordedState(
 		}
 	}
 
-	return c.compareState(resolvedChecksum, deployed, containers), nil
+	composeFilePath := filepath.Join(c.getProjectDirectory(service), composeFile)
+
+	return c.compareState(composeFilePath, resolvedChecksum, deployed, containers), nil
 }
 
 // missingStateDrift returns why a project without a recorded state, which isn't adopted, needs to be applied.
@@ -469,7 +471,9 @@ func (c Compose) deployedFromComposeFile(service *Service, containers []composeC
 }
 
 // compareState returns a human-readable list of differences between the deployed state and the containers.
+// composeFilePath is the downloaded compose file, which the agent deploys the project from.
 func (c Compose) compareState(
+	composeFilePath string,
 	resolvedChecksum string,
 	deployed *composeDeployedState,
 	containers []composeContainer,
@@ -490,7 +494,7 @@ func (c Compose) compareState(
 	for _, container := range containers {
 		containerCount[container.Service]++
 
-		if difference := c.compareContainer(deployed, container); difference != "" {
+		if difference := c.compareContainer(composeFilePath, deployed, container); difference != "" {
 			drift = append(drift, difference)
 		}
 	}
@@ -512,10 +516,21 @@ func (c Compose) compareState(
 }
 
 // compareContainer returns how the container differs from the deployed state, or an empty string if it doesn't.
-func (c Compose) compareContainer(deployed *composeDeployedState, container composeContainer) string {
+func (c Compose) compareContainer(
+	composeFilePath string,
+	deployed *composeDeployedState,
+	container composeContainer,
+) string {
 	deployedService, ok := deployed.Services[container.Service]
 	if !ok {
 		return fmt.Sprintf("container %s belongs to service %s, which was not deployed", container.Name, container.Service)
+	}
+
+	// A container recreated from another compose file can have the same config hash, but e.g. other volumes, as the
+	// hash only covers the service's own configuration.
+	if container.ConfigFiles != "" && container.ConfigFiles != composeFilePath {
+		return fmt.Sprintf("container %s of service %s was deployed from another compose file (%s)",
+			container.Name, container.Service, container.ConfigFiles)
 	}
 
 	if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
