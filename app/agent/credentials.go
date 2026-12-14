@@ -124,7 +124,7 @@ func (agent *Agent) createPrivateKey() error {
 	pemBytes := pem.EncodeToMemory(pemBlock)
 	keyPath := filepath.Join(agent.cfg.Directory, credentialsDirectory, privateKeyFilename)
 
-	if err = utils.WriteFileAtomic(keyPath, pemBytes, credentialsFileMode); err != nil {
+	if err = utils.WriteFileSync(keyPath, pemBytes, credentialsFileMode); err != nil {
 		return fmt.Errorf("unable to write private key to %s: %w", keyPath, err)
 	}
 
@@ -189,7 +189,7 @@ func (agent *Agent) saveCertificate(pemCertificate []byte) error {
 
 	keyPath := filepath.Join(agent.cfg.Directory, credentialsDirectory, certificateFilename)
 
-	if err = utils.WriteFileAtomic(keyPath, pemCertificate, credentialsFileMode); err != nil {
+	if err = utils.WriteFileSync(keyPath, pemCertificate, credentialsFileMode); err != nil {
 		return fmt.Errorf("error writing certificate: %w", err)
 	}
 
