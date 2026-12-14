@@ -99,8 +99,14 @@ func Test_canonicalJSON(t *testing.T) {
 	_, err = canonicalJSON([]byte(`{"a": 1`))
 	assert.True(t, err != nil)
 
-	_, err = canonicalJSON([]byte(`{"a": 1} {"b": 2}`))
-	assert.True(t, err != nil)
+	for _, input := range []string{`{"a": 1} {"b": 2}`, `{"a": 1}]`, `{"a": 1}}`} {
+		_, err = canonicalJSON([]byte(input))
+		assert.True(t, err != nil)
+	}
+
+	// whitespace after the document is allowed
+	_, err = canonicalJSON([]byte("{\"a\": 1}\n"))
+	assert.NoError(t, err)
 }
 
 func Test_resolvedChecksum(t *testing.T) {

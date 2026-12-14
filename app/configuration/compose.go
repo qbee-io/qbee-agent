@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 
@@ -124,7 +125,8 @@ func canonicalJSON(data []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	if decoder.More() {
+	// the input must end after the document (decoder.More doesn't detect a trailing ']' or '}')
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return nil, errors.New("unexpected data after JSON document")
 	}
 
