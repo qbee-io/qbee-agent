@@ -503,14 +503,13 @@ func testComposeStateDrift(t *testing.T, composeVersion string) {
 	}
 	assert.Equal(t, reports, expectedReports)
 
-	// escaped dollar signs survive resolving the compose file
+	// escaped dollar signs are deployed unescaped
 	env := r.MustExec("docker", "inspect", "--format", "{{.Config.Env}}", project+"-web-1")
 	assert.True(t, strings.Contains(string(env), "ESCAPED=pa$word"))
 
-	// the resolved compose file contains the env_file contents, which may be secrets
+	// the resolved configuration contains the env_file contents, which may be secrets, so it isn't written to disk
 	projectDirectory := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
-	resolvedPerms := r.MustExec("stat", "--format", "%a", projectDirectory+"/compose.resolved.json")
-	assert.Equal(t, strings.TrimSpace(string(resolvedPerms)), "600")
+	r.MustExec("test", "!", "-e", projectDirectory+"/compose.resolved.json")
 
 	// running state matches the deployed configuration, so nothing should happen
 	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
@@ -684,6 +683,26 @@ func Test_ComposeMissingEnvFile(t *testing.T) {
 	}
 }
 
+// Test_ComposeIndependentProjects verifies that a failing project doesn't prevent other projects from being deployed.
+func Test_ComposeIndependentProjects(t *testing.T) {
+	r := runner.New(t)
+
+	const failing, working = "project-failing", "project-working"
+	defer r.MustExec("docker", "compose", "-p", working, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+	config := newComposeTestConfig(
+		configuration.Compose{Name: failing, File: "file:///docker-compose/compose-envfile.yml"},
+		configuration.Compose{Name: working, File: "file:///docker-compose/compose-nobuild.yml"},
+	)
+
+	r.MustExec("rm", "/docker-compose/app.env")
+
+	reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Length(t, reports, 4)
+	assert.True(t, strings.HasPrefix(reports[1], "[ERR] Cannot resolve compose file for project "+failing))
+	assert.Equal(t, reports[3], "[INFO] Started compose project "+working)
+}
+
 // Test_ComposeFailedDeployment verifies that a deployment which failed in `docker compose up` is retried, even with
 // skip_restart and without changes to the compose file, until it succeeds.
 func Test_ComposeFailedDeployment(t *testing.T) {
@@ -730,9 +749,9 @@ func Test_ComposeFailedDeployment(t *testing.T) {
 	}
 }
 
-// Test_ComposeLegacyContainers verifies that containers deployed by earlier agent versions (from the downloaded
-// compose file, without a recorded state) are adopted, so upgrading the agent doesn't re-apply them, and that drift
-// is detected after they are adopted.
+// Test_ComposeLegacyContainers verifies that containers deployed from the downloaded compose file without a recorded
+// state (by earlier agent versions, or after the state file was removed) are adopted, so upgrading the agent doesn't
+// re-apply them, and that drift is detected after they are adopted.
 func Test_ComposeLegacyContainers(t *testing.T) {
 	tests := []struct {
 		name string
@@ -770,13 +789,9 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 				reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Length(t, reports, 2)
 
-				// containers deployed by this agent version are not adopted when the recorded state is lost
-				// (e.g. a power loss before it was written to disk), the project is re-applied instead
+				// containers deployed by this agent version are adopted when the state file was removed
 				projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
 				r.MustExec("rm", projectDir+"/compose.state.json")
-
-				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
-				assert.Equal(t, reports, reapplied)
 
 				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Empty(t, reports)

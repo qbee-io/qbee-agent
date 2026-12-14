@@ -52,7 +52,6 @@ type Compose struct {
 }
 
 const composeFile = "compose.yml"
-const composeResolvedFile = "compose.resolved.json"
 const composeContext = "context"
 const dockerComposeTimeout = "60"
 
@@ -91,9 +90,8 @@ func (c Compose) baseCommand(service *Service, file string) []string {
 }
 
 // upCommand returns the command which brings the project into the desired state.
-// It deploys the resolved compose file (see resolve).
 func (c Compose) upCommand(service *Service) []string {
-	cmd := append(c.baseCommand(service, composeResolvedFile),
+	cmd := append(c.baseCommand(service, composeFile),
 		"up",
 		"--build",
 		"--remove-orphans",
@@ -113,9 +111,9 @@ func (c Compose) upCommand(service *Service) []string {
 // Detecting drift
 //
 // After deploying a project, the agent records the state docker compose deployed it in (composeDeployedState):
-// the checksum of the resolved compose file it was deployed from, and the containers of each service with their
+// the checksum of the resolved configuration it was deployed with, and the containers of each service with their
 // config hash labels (com.docker.compose.config-hash). On later runs, the project is re-applied when:
-//   - the resolved compose file changed, e.g. a changed env_file or variable (see resolve)
+//   - the resolved configuration changed, e.g. a changed env_file or variable (see resolve)
 //   - a container has a different config hash label, i.e. it was recreated with a different configuration
 //     outside the agent
 //   - a container belongs to a service that wasn't deployed (orphan)
@@ -128,61 +126,39 @@ func (c Compose) upCommand(service *Service) []string {
 // before calculating the label (e.g. references to other services, image volumes, providers, models). Comparing
 // the labels with themselves only relies on a container's labels not changing while the container exists.
 //
-// Projects without a recorded state are handled by compareWithRecordedState: containers deployed by earlier versions
-// of the agent are adopted, other projects are re-applied.
+// Projects without a recorded state are handled by compareWithRecordedState: containers deployed from the downloaded
+// compose file (e.g. by earlier versions of the agent) are adopted, other projects are applied.
 //
 // Containers started with `docker compose run` (one-off containers) are not part of the deployed project, and are
 // ignored (see listContainers).
 
-// resolve renders the downloaded compose file into composeResolvedFile and returns the checksum of the result.
+// resolve returns the checksum of the resolved configuration of the downloaded compose file.
 //
-// composeResolvedFile is the file deployed by upCommand. It's the output of `docker compose config`, which has
-// variables interpolated and env_file contents merged into the service environment. A change to any of these
-// therefore changes the checksum, even if the downloaded compose file didn't change.
+// The resolved configuration is the output of `docker compose config`, which has variables interpolated and env_file
+// contents merged into the service environment. A change to any of these therefore changes the checksum, even if the
+// downloaded compose file didn't change. The output is only used for the checksum: it may contain secrets from
+// env_file, so it isn't written to disk, and the project is deployed from the downloaded compose file (see
+// upCommand). If an env_file changes between resolving and deploying the project, the next run re-applies it.
 //
-// The output is stored in a canonical form (see canonicalJSON), as docker compose versions order the keys differently.
-// Otherwise, upgrading docker compose would change the checksum, and re-apply the project, even when the
-// configuration is the same.
+// The checksum is taken over a canonical form of the output (see canonicalJSON), as docker compose versions order the
+// keys differently. Otherwise, upgrading docker compose would change the checksum, and re-apply the project, even
+// when the configuration is the same.
 func (c Compose) resolve(ctx context.Context, service *Service) (string, error) {
-	resolved, err := c.writeResolvedFile(ctx, service)
+	cmd := append(c.baseCommand(service, composeFile), "config", "--format", "json")
+
+	output, err := utils.RunCommand(ctx, cmd)
 	if err != nil {
 		return "", err
+	}
+
+	resolved, err := canonicalJSON(output)
+	if err != nil {
+		return "", fmt.Errorf("cannot parse resolved compose configuration: %w", err)
 	}
 
 	checksum := sha256.Sum256(resolved)
 
 	return hex.EncodeToString(checksum[:]), nil
-}
-
-// writeResolvedFile writes the output of `docker compose config` for the downloaded compose file to
-// composeResolvedFile and returns it.
-func (c Compose) writeResolvedFile(ctx context.Context, service *Service) ([]byte, error) {
-	cmd := append(c.baseCommand(service, composeFile), "config", "--format", "json")
-
-	output, err := utils.RunCommand(ctx, cmd)
-	if err != nil {
-		return nil, err
-	}
-
-	resolved, err := canonicalJSON(output)
-	if err != nil {
-		return nil, fmt.Errorf("cannot parse resolved compose file: %w", err)
-	}
-
-	resolvedPath := filepath.Join(c.getProjectDirectory(service), composeResolvedFile)
-
-	// avoid unnecessary writes when nothing has changed
-	current, err := os.ReadFile(resolvedPath)
-	if err == nil && bytes.Equal(current, resolved) {
-		return resolved, nil
-	}
-
-	// the resolved file may contain secrets from env_file, so it's only readable by the agent
-	if err := writeFileAtomic(resolvedPath, resolved, 0700, 0600); err != nil {
-		return nil, err
-	}
-
-	return resolved, nil
 }
 
 // canonicalJSON returns the JSON document in a canonical form: object keys sorted, without insignificant whitespace.
@@ -213,7 +189,7 @@ func canonicalJSON(data []byte) ([]byte, error) {
 
 // composeDeployedState is the state of a compose project after it was deployed by the agent.
 type composeDeployedState struct {
-	// ResolvedChecksum is the checksum of the resolved compose file the project was deployed from (see resolve).
+	// ResolvedChecksum is the checksum of the resolved configuration the project was deployed with (see resolve).
 	// It's empty while a deployment is in progress, so that a failed deployment is retried.
 	ResolvedChecksum string `json:"resolved_checksum"`
 
@@ -258,7 +234,7 @@ func (c Compose) deployedStatePath(service *Service) string {
 }
 
 // loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
-// wasn't deployed by this version of the agent, or its state was lost). A state which can't be parsed is returned as
+// wasn't deployed by this version of the agent, or its state file was removed). A state which can't be parsed is returned as
 // an empty state, so that the project is re-applied.
 func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) {
 	data, err := os.ReadFile(c.deployedStatePath(service))
@@ -290,8 +266,8 @@ func (c Compose) saveDeployedState(service *Service, state *composeDeployedState
 // recordPendingDeployment records an empty state until the deployment completes, so that a recorded state always
 // means the last deployment succeeded. Usually the previous state would also detect a failed deployment (its
 // checksum or containers no longer match), but not when there is no previous state:
-//   - after an agent upgrade, the containers deployed by the earlier agent would be adopted with the new checksum,
-//     and the changed configuration would never be applied
+//   - the containers deployed from the compose file (e.g. by an earlier agent, or partially by the failed deployment)
+//     would be adopted with the new checksum, and the changed configuration would never be applied
 //   - with skip_restart, a project without containers is not seen as drift, and would never be deployed
 func (c Compose) recordPendingDeployment(service *Service) error {
 	return c.saveDeployedState(service, &composeDeployedState{})
@@ -434,10 +410,10 @@ func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChec
 // compareWithRecordedState compares the recorded state of the project with the containers, like detectDrift.
 //
 // A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
-// recorded state was lost (e.g. a power loss before the state file was written to disk). Containers deployed by an
-// earlier version of the agent are adopted as the deployed state, so that upgrading the agent doesn't re-apply all
-// projects. They are still checked for their state (e.g. stopped). Other projects without a state are re-applied,
-// except projects without containers with skip_restart (see missingStateDrift).
+// state file was removed. Containers deployed from the downloaded compose file are adopted as the deployed state, so
+// that upgrading the agent doesn't re-apply all projects. They are still checked for their state (e.g. stopped).
+// Other projects without a state are applied, except projects without containers with skip_restart (see
+// missingStateDrift). An interrupted deployment always has a recorded (pending) state (see recordPendingDeployment).
 func (c Compose) compareWithRecordedState(
 	service *Service,
 	resolvedChecksum string,
@@ -449,7 +425,7 @@ func (c Compose) compareWithRecordedState(
 	}
 
 	if deployed == nil {
-		if len(containers) == 0 || !c.deployedByEarlierAgent(service, containers) {
+		if len(containers) == 0 || !c.deployedFromComposeFile(service, containers) {
 			return c.missingStateDrift(containers), nil
 		}
 
@@ -473,14 +449,12 @@ func (c Compose) missingStateDrift(containers []composeContainer) []string {
 		return []string{"project is not deployed"}
 	}
 
-	// Containers deployed by this version of the agent (from the resolved compose file) can't be trusted without a
-	// recorded state, as the deployment may not have completed.
+	// the containers were deployed from another compose file (e.g. manually), so they don't match the configuration
 	return []string{"no deployed state is recorded for the project"}
 }
 
-// deployedByEarlierAgent returns whether all containers were deployed from the downloaded compose file, as
-// earlier versions of the agent did, instead of from the resolved compose file.
-func (c Compose) deployedByEarlierAgent(service *Service, containers []composeContainer) bool {
+// deployedFromComposeFile returns whether all containers were deployed from the downloaded compose file.
+func (c Compose) deployedFromComposeFile(service *Service, containers []composeContainer) bool {
 	downloadedFile := filepath.Join(c.getProjectDirectory(service), composeFile)
 
 	for _, container := range containers {
