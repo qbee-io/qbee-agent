@@ -134,14 +134,24 @@ func Test_WriteFileAtomic(t *testing.T) {
 		assert.True(t, errors.Is(err, fs.ErrNotExist))
 	})
 
-	t.Run("rejects path ending with a separator", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "sub")
-		assert.NoError(t, os.Mkdir(dir, 0700))
+	t.Run("rejects paths that aren't clean", func(t *testing.T) {
+		base := t.TempDir()
+		assert.NoError(t, os.MkdirAll(filepath.Join(base, "real", "sub"), 0700))
+		assert.NoError(t, os.Symlink(filepath.Join(base, "real", "sub"), filepath.Join(base, "link")))
 
-		assert.True(t, WriteFileAtomic(dir+"/", []byte("data"), perm) != nil)
+		for _, path := range []string{
+			filepath.Join(base, "real", "sub") + "/", // would write real/sub/sub
+			base + "/link/../state.json",             // the kernel resolves this to real/state.json
+			base + "/./state.json",
+			base + "//state.json",
+		} {
+			assert.True(t, WriteFileAtomic(path, []byte("data"), perm) != nil)
+		}
 
-		_, err := os.Lstat(filepath.Join(dir, "sub"))
-		assert.True(t, errors.Is(err, fs.ErrNotExist))
+		for _, path := range []string{"state.json", "real/state.json", "real/sub/sub"} {
+			_, err := os.Lstat(filepath.Join(base, path))
+			assert.True(t, errors.Is(err, fs.ErrNotExist))
+		}
 	})
 
 	t.Run("rejects names reserved for lock files", func(t *testing.T) {
