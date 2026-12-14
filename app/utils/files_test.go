@@ -134,6 +134,16 @@ func Test_WriteFileAtomic(t *testing.T) {
 		assert.True(t, errors.Is(err, fs.ErrNotExist))
 	})
 
+	t.Run("rejects names reserved for lock files", func(t *testing.T) {
+		base := t.TempDir()
+		path := filepath.Join(base, "state.lock")
+
+		assert.True(t, WriteFileAtomic(path, []byte("data"), perm) != nil)
+
+		_, err := os.Lstat(path)
+		assert.True(t, errors.Is(err, fs.ErrNotExist))
+	})
+
 	t.Run("removes symlinked lock file without following it", func(t *testing.T) {
 		base := t.TempDir()
 		victim := filepath.Join(base, "victim")
