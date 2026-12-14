@@ -722,17 +722,6 @@ func writeFileAtomic(path string, data []byte, dirPermission, filePermission os.
 	return nil
 }
 
-// syncRootDirectory syncs the directory of root to disk.
-func syncRootDirectory(root *os.Root) error {
-	dir, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-
-	return dir.Sync()
-}
-
 // isFileReady returns true if provided file exists and has expected contents.
 func isFileReady(path string, fileMetadata *FileMetadata) (bool, error) {
 	fd, err := os.Open(path)
@@ -862,8 +851,7 @@ func makeDirectoriesAnchored(dirPath string, permissions os.FileMode, uid, gid i
 }
 
 // ensureSubdirectoryAnchored opens the directory name within parent, creating it with the given
-// owner first if missing. A directory that already existed keeps its current owner. A newly created directory is
-// synced to its parent, so that it survives a power loss.
+// owner first if missing. A directory that already existed keeps its current owner.
 func ensureSubdirectoryAnchored(parent *os.Root, name string, permissions os.FileMode, uid, gid int) (*os.Root, error) {
 	err := parent.Mkdir(name, permissions)
 	if err != nil && !errors.Is(err, fs.ErrExist) {
@@ -890,12 +878,6 @@ func ensureSubdirectoryAnchored(parent *os.Root, name string, permissions os.Fil
 	if err = dir.Chown(".", uid, gid); err != nil {
 		_ = dir.Close()
 		return nil, fmt.Errorf("cannot change owner of %s: %w", name, err)
-	}
-
-	// sync the parent, so that the new directory isn't lost on a power loss after files were written to it
-	if err = syncRootDirectory(parent); err != nil {
-		_ = dir.Close()
-		return nil, fmt.Errorf("cannot sync parent of %s: %w", name, err)
 	}
 
 	return dir, nil
