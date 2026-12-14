@@ -114,17 +114,20 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 		return err
 	}
 
+	// Projects are independent, so a failing project (e.g. a missing env_file) doesn't stop the others from being
+	// deployed. Each project reports its own errors, and the first error is returned.
+	var firstErr error
 	for _, project := range d.Projects {
 		if !CheckCondition(ctx, project.PreCondition) {
 			continue
 		}
 
-		if err := project.apply(ctx, service); err != nil {
-			return err
+		if err := project.apply(ctx, service); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 
-	return nil
+	return firstErr
 }
 
 // apply downloads the project's compose file and deploys the project when the file changed or the project has
@@ -136,16 +139,6 @@ func (c Compose) apply(ctx context.Context, service *Service) error {
 		return err
 	}
 
-	// A changed compose file is always deployed. The pending deployment is recorded before resolving the file, as
-	// resolving can fail (e.g. a missing env_file), and the next run won't see the file as changed.
-	if created {
-		if err := c.recordPendingDeployment(service); err != nil {
-			ReportError(ctx, err, "Cannot record state of compose project %s", c.Name)
-			return err
-		}
-	}
-
-	// render the compose file into the file that is deployed (see resolve)
 	resolvedChecksum, err := c.resolve(ctx, service)
 	if err != nil {
 		ReportError(ctx, err, "Cannot resolve compose file for project %s", c.Name)
@@ -219,18 +212,35 @@ func (d DockerComposeBundle) ParseVersion(output string) (string, error) {
 	return matches[1], nil
 }
 
+// getResources downloads the compose file and the build context, and returns whether one of them changed.
+//
+// A changed compose file or build context is always deployed. The pending deployment is recorded as soon as one of
+// them was downloaded, as the following steps can fail (e.g. downloading the build context, or a missing env_file
+// when resolving the configuration), and the next run won't see the file as changed (see recordPendingDeployment).
 func (c Compose) getResources(ctx context.Context, service *Service) (bool, error) {
-	downloadedComposeFile, err := c.getComposeFile(ctx, service)
+	composeCreated, err := c.getComposeFile(ctx, service)
 	if err != nil {
 		return false, err
 	}
 
-	downloadedContextFile, err := c.getContext(ctx, service)
+	if composeCreated {
+		if err := c.recordPendingDeployment(service); err != nil {
+			return false, err
+		}
+	}
+
+	contextCreated, err := c.getContext(ctx, service)
 	if err != nil {
 		return false, err
 	}
 
-	return downloadedComposeFile || downloadedContextFile, nil
+	if contextCreated && !composeCreated {
+		if err := c.recordPendingDeployment(service); err != nil {
+			return false, err
+		}
+	}
+
+	return composeCreated || contextCreated, nil
 }
 
 func (c Compose) getComposeFile(ctx context.Context, service *Service) (bool, error) {

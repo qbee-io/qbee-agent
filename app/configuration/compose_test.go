@@ -167,7 +167,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 	tests := []struct {
 		name        string
 		skipRestart bool
-		// containers are deployed from the downloaded (legacy) or resolved compose file (see file below)
+		// containers are deployed from the downloaded or another compose file (see file below)
 		containers []func(projectDir string) composeContainer
 		expected   []string
 		adopted    bool
@@ -182,7 +182,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			expected:    []string{},
 		},
 		{
-			name: "deployed by an earlier agent",
+			name: "deployed from the compose file (earlier agent or removed state file)",
 			containers: []func(string) composeContainer{
 				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
 				func(dir string) composeContainer {
@@ -193,7 +193,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			adopted:  true,
 		},
 		{
-			name: "deployed by an earlier agent with a stopped container",
+			name: "deployed from the compose file with a stopped container",
 			containers: []func(string) composeContainer{
 				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "exited") },
 			},
@@ -201,29 +201,20 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			adopted:  true,
 		},
 		{
-			name: "deployed by this agent, state lost",
-			containers: []func(string) composeContainer{
-				func(dir string) composeContainer {
-					return container("p-web-1", "web", dir+"/compose.resolved.json", "running")
-				},
-			},
-			expected: []string{"no deployed state is recorded for the project"},
-		},
-		{
-			name: "partially deployed by this agent",
-			containers: []func(string) composeContainer{
-				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
-				func(dir string) composeContainer {
-					return container("p-redis-1", "redis", dir+"/compose.resolved.json", "running")
-				},
-			},
-			expected: []string{"no deployed state is recorded for the project"},
-		},
-		{
 			name: "deployed from another compose file",
 			containers: []func(string) composeContainer{
 				func(dir string) composeContainer {
 					return container("p-web-1", "web", "/elsewhere/compose.yml", "running")
+				},
+			},
+			expected: []string{"no deployed state is recorded for the project"},
+		},
+		{
+			name: "partially deployed from another compose file",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
+				func(dir string) composeContainer {
+					return container("p-redis-1", "redis", "/elsewhere/compose.yml", "running")
 				},
 			},
 			expected: []string{"no deployed state is recorded for the project"},
@@ -441,7 +432,7 @@ func Test_Compose_upCommand(t *testing.T) {
 		"docker", "compose",
 		"--project-name", "p",
 		"--project-directory", "/cache/" + DockerComposeDirectory + "/p/context",
-		"--file", "/cache/" + DockerComposeDirectory + "/p/compose.resolved.json",
+		"--file", "/cache/" + DockerComposeDirectory + "/p/compose.yml",
 	})
 	assert.True(t, slices.Contains(cmd, "--force-recreate"))
 }
