@@ -476,9 +476,12 @@ func (c Compose) compareState(
 ) []string {
 	drift := make([]string, 0)
 
+	// a pending deployment has no services recorded, so comparing the containers would only list them all
 	if deployed.ResolvedChecksum == "" {
-		drift = append(drift, "the last deployment of the project didn't complete")
-	} else if deployed.ResolvedChecksum != resolvedChecksum {
+		return []string{"the last deployment of the project didn't complete"}
+	}
+
+	if deployed.ResolvedChecksum != resolvedChecksum {
 		drift = append(drift, "compose configuration changed since the project was deployed")
 	}
 

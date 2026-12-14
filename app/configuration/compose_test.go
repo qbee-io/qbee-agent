@@ -336,10 +336,7 @@ func Test_Compose_compareState(t *testing.T) {
 			containers: []composeContainer{
 				running("p-web-1", "web", "hash-web"),
 			},
-			expected: []string{
-				"the last deployment of the project didn't complete",
-				"container p-web-1 belongs to service web, which was not deployed",
-			},
+			expected: []string{"the last deployment of the project didn't complete"},
 		},
 		{
 			name:     "container recreated with a different configuration",
