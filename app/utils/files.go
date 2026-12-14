@@ -31,13 +31,17 @@ import (
 const lockSuffix = ".lock"
 
 // WriteFileAtomic replaces the file at path with data, so that the file has either its previous or its new contents,
-// also after a crash or a power loss. The directory of path must exist, and path must not end with a separator.
+// also after a crash or a power loss. The directory of path must exist.
+//
+// path must be clean (see filepath.Clean), e.g. as returned by filepath.Join. filepath.Dir and filepath.Base work on
+// the path as text, while the kernel follows symlinks, so they could select another file than the kernel would:
+// "dir/sub/" would write "dir/sub/sub", and "dir/link/../file" would write "dir/file" rather than a file next to
+// the target of the symlink.
 //
 // See WriteFileAtomicRoot for details.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	// filepath.Dir and filepath.Base ignore a trailing separator, so "dir/sub/" would write "dir/sub/sub"
-	if strings.HasSuffix(path, string(filepath.Separator)) {
-		return fmt.Errorf("error writing file %s: path ends with a separator", path)
+	if path != filepath.Clean(path) {
+		return fmt.Errorf("error writing file %s: path isn't clean (expected %s)", path, filepath.Clean(path))
 	}
 
 	root, err := os.OpenRoot(filepath.Dir(path))
