@@ -566,7 +566,7 @@ func testComposeStateDrift(t *testing.T, composeVersion string) {
 }
 
 // Test_ComposeUpgrade verifies that upgrading docker compose doesn't re-apply a project whose configuration didn't
-// change, although docker compose versions render the resolved compose file differently (see canonicalJSON).
+// change, although docker compose versions render the resolved configuration differently (see canonicalJSON).
 func Test_ComposeUpgrade(t *testing.T) {
 	r := runner.New(t)
 
