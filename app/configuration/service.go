@@ -32,6 +32,7 @@ import (
 	"go.qbee.io/agent/app/api"
 	"go.qbee.io/agent/app/log"
 	"go.qbee.io/agent/app/metrics"
+	"go.qbee.io/agent/app/utils"
 	"go.qbee.io/agent/app/utils/files"
 )
 
@@ -702,22 +703,14 @@ const (
 func (srv *Service) persistConfig(cfg *CommittedConfig) {
 	filename := filepath.Join(srv.appDirectory, configCacheFileName)
 
-	fp, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, configCacheFileMode)
+	data, err := json.Marshal(cfg)
 	if err != nil {
-		log.Errorf("failed to open config cache file: %v", err)
-		return
-	}
-	defer func() { _ = fp.Close() }()
-
-	if err = json.NewEncoder(fp).Encode(cfg); err != nil {
 		log.Errorf("failed to marshal config: %v", err)
 		return
 	}
 
-	// sync disk writes to avoid data loss
-	if err = fp.Sync(); err != nil {
-		log.Errorf("failed to sync config file: %v", err)
-		return
+	if err = utils.WriteFileAtomic(filename, data, configCacheFileMode); err != nil {
+		log.Errorf("failed to write config cache file: %v", err)
 	}
 }
 

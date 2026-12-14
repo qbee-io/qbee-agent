@@ -33,6 +33,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"go.qbee.io/agent/app/utils"
 	"go.qbee.io/agent/app/utils/assert"
 )
 
@@ -393,6 +394,8 @@ func Test_writeFileAtomic(t *testing.T) {
 	t.Run("removes stale lock file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "state.json")
 		assert.NoError(t, os.WriteFile(path+".lock", []byte("interrupted"), filePerm))
+		staleTime := time.Now().Add(-2 * utils.StaleLockAge)
+		assert.NoError(t, os.Chtimes(path+".lock", staleTime, staleTime))
 
 		assert.NoError(t, writeFileAtomic(path, []byte("data"), dirPerm, filePerm))
 
