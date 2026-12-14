@@ -22,9 +22,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
+
+// lockSuffix is the suffix of the file WriteFileAtomicRoot writes the new contents to.
+const lockSuffix = ".lock"
 
 // WriteFileAtomic replaces the file at path with data, so that the file has either its previous or its new contents,
 // also after a crash or a power loss. The directory of path must exist.
@@ -62,7 +66,8 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 // released by the kernel when the process exits, so it can't be left behind, and it makes step 2 safe.
 //
 // name must be a file directly in root, not a path: the directory that is locked and synced is root, so it has to
-// be the directory containing the file. Use WriteFileAtomic for paths.
+// be the directory containing the file. Use WriteFileAtomic for paths. name can't end with ".lock" either, as that
+// file could be removed as a leftover "<name>.lock" when writing another file.
 //
 // All operations go through root, so symlinks can't redirect the write outside of it. "<name>.lock" is created with
 // O_NOFOLLOW, and the rename replaces a symlink at name instead of following it.
@@ -71,7 +76,11 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 		return fmt.Errorf("%q is not a file name", name)
 	}
 
-	lockName := name + ".lock"
+	if strings.HasSuffix(name, lockSuffix) {
+		return fmt.Errorf("%q ends with %s, which is reserved for lock files", name, lockSuffix)
+	}
+
+	lockName := name + lockSuffix
 
 	dir, err := root.Open(".")
 	if err != nil {
