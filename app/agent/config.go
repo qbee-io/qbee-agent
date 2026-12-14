@@ -124,8 +124,8 @@ func (agent *Agent) saveConfig() error {
 
 	configPath := filepath.Join(agent.cfg.Directory, configFileName)
 
-	// Write file with sync to ensure data is written to disk
-	if err = utils.WriteFileSync(configPath, config, configFileMode); err != nil {
+	// Replace the file atomically, so that a power loss can't leave a partly written configuration
+	if err = utils.WriteFileAtomic(configPath, config, configFileMode); err != nil {
 		return fmt.Errorf("error writing config file %s: %w", configPath, err)
 	}
 	return nil
