@@ -113,25 +113,36 @@ func (c Compose) upCommand(service *Service) []string {
 // env_file, so it isn't written to disk, and the project is deployed from the downloaded compose file (see
 // upCommand). If an env_file changes between resolving and deploying the project, the next run re-applies it.
 //
-// The checksum is taken over a canonical form of the output (see canonicalJSON), as docker compose versions order the
-// keys differently. Otherwise, upgrading docker compose would change the checksum, and re-apply the project, even
-// when the configuration is the same.
+// The output of docker compose is not included in errors: it can contain values from env_file (e.g. a value with an
+// unterminated quote is repeated in the error), which may be secrets.
 func (c Compose) resolve(ctx context.Context, service *Service) (string, error) {
 	cmd := append(c.baseCommand(service, composeFile), "config", "--format", "json")
 
-	output, err := utils.RunCommand(ctx, cmd)
+	output, err := utils.NewCommand(ctx, cmd).Output()
 	if err != nil {
-		return "", err
+		// exec.ExitError doesn't include the output of the command in its message
+		return "", fmt.Errorf("docker compose config failed (run it on the device for details): %w", err)
 	}
 
+	return resolvedChecksum(output), nil
+}
+
+// resolvedChecksum returns the checksum of the output of `docker compose config`.
+//
+// The checksum is taken over a canonical form of the output (see canonicalJSON), as docker compose versions order the
+// keys differently. Otherwise, upgrading docker compose would change the checksum, and re-apply the project, even
+// when the configuration is the same. Docker compose v2.25.0 renders YAML even with `--format json`, so output which
+// isn't JSON is used as it is. It's still the same on every run, so only an upgrade from that version re-applies the
+// project once.
+func resolvedChecksum(output []byte) string {
 	resolved, err := canonicalJSON(output)
 	if err != nil {
-		return "", fmt.Errorf("cannot parse resolved compose configuration: %w", err)
+		resolved = output
 	}
 
 	checksum := sha256.Sum256(resolved)
 
-	return hex.EncodeToString(checksum[:]), nil
+	return hex.EncodeToString(checksum[:])
 }
 
 // canonicalJSON returns the JSON document in a canonical form: object keys sorted, without insignificant whitespace.

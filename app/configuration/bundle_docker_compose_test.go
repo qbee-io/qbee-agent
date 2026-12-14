@@ -564,6 +564,14 @@ func Test_ComposeMissingEnvFile(t *testing.T) {
 			assert.Length(t, reports, 2)
 			assert.True(t, strings.HasPrefix(reports[1], "[ERR] Cannot resolve compose file for project "+project))
 
+			// errors of docker compose config aren't reported, as they can contain values from env_file
+			r.CreateFileWithPerms("/docker-compose/app.env", []byte("SECRET=\"top-secret\n"), 0644)
+
+			reports, logs := configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 1)
+			assert.True(t, strings.HasPrefix(reports[0], "[ERR] Cannot resolve compose file for project "+project))
+			assert.False(t, strings.Contains(strings.Join(append(reports, logs...), "\n"), "top-secret"))
+
 			r.CreateFileWithPerms("/docker-compose/app.env", []byte("DEBUG=1\n"), 0644)
 
 			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
