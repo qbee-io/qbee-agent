@@ -118,6 +118,22 @@ func Test_WriteFileAtomic(t *testing.T) {
 		assertNoLockFile(t, path)
 	})
 
+	t.Run("rejects names that aren't a file directly in root", func(t *testing.T) {
+		base := t.TempDir()
+		assert.NoError(t, os.Mkdir(filepath.Join(base, "sub"), 0700))
+
+		root, err := os.OpenRoot(base)
+		assert.NoError(t, err)
+		defer func() { _ = root.Close() }()
+
+		for _, name := range []string{"sub/state.json", "", ".", "..", "sub/", "../state.json"} {
+			assert.True(t, WriteFileAtomicRoot(root, name, []byte("data"), perm) != nil)
+		}
+
+		_, err = os.Lstat(filepath.Join(base, "sub", "state.json"))
+		assert.True(t, errors.Is(err, fs.ErrNotExist))
+	})
+
 	t.Run("removes symlinked lock file without following it", func(t *testing.T) {
 		base := t.TempDir()
 		victim := filepath.Join(base, "victim")
