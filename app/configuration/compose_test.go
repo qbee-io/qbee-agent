@@ -23,6 +23,61 @@ import (
 	"go.qbee.io/agent/app/utils/assert"
 )
 
+func Test_parseComposeContainers(t *testing.T) {
+	// trimmed output of docker inspect (docker 29.10.1)
+	dockerOutput := `[{
+		"Id": "4f2a",
+		"Name": "/p-web-1",
+		"State": {"Status": "running", "Running": true, "ExitCode": 0},
+		"Config": {"Image": "nginx:alpine", "Labels": {
+			"com.docker.compose.project": "p",
+			"com.docker.compose.service": "web",
+			"com.docker.compose.config-hash": "abc",
+			"com.docker.compose.oneoff": "False",
+			"com.docker.compose.project.config_files": "/p/a.yml,/p/b.yml"
+		}}
+	}, {
+		"Id": "9c1d",
+		"Name": "/p-redis-1",
+		"State": {"Status": "exited", "Running": false, "ExitCode": 137},
+		"Config": {"Labels": {"com.docker.compose.service": "redis", "com.docker.compose.config-hash": "def"}}
+	}]`
+
+	containers, err := parseComposeContainers([]byte(dockerOutput))
+	assert.NoError(t, err)
+	assert.Equal(t, containers, []composeContainer{
+		{Name: "p-web-1", Service: "web", ConfigHash: "abc", ConfigFiles: "/p/a.yml,/p/b.yml", State: "running"},
+		{Name: "p-redis-1", Service: "redis", ConfigHash: "def", State: "exited", ExitCode: 137},
+	})
+
+	// trimmed output of podman inspect (podman 4.3.1), which doesn't prefix names with a slash
+	podmanOutput := `[{
+		"Id": "7e3b",
+		"Name": "p-web-1",
+		"State": {"OciVersion": "1.0.2", "Status": "created", "Running": false, "ExitCode": 0},
+		"Config": {"Labels": {"com.docker.compose.service": "web", "com.docker.compose.config-hash": "abc"}}
+	}]`
+
+	containers, err = parseComposeContainers([]byte(podmanOutput))
+	assert.NoError(t, err)
+	assert.Equal(t, containers, []composeContainer{
+		{Name: "p-web-1", Service: "web", ConfigHash: "abc", State: "created"},
+	})
+
+	// containers without labels
+	containers, err = parseComposeContainers([]byte(`[{"Name": "/p-web-1", "State": {"Status": "running"}}]`))
+	assert.NoError(t, err)
+	assert.Equal(t, containers, []composeContainer{{Name: "p-web-1", State: "running"}})
+
+	_, err = parseComposeContainers([]byte("p-web-1\tweb\n"))
+	assert.NotEmpty(t, err)
+}
+
+func Test_composeContainer_status(t *testing.T) {
+	assert.Equal(t, composeContainer{State: "exited", ExitCode: 137}.status(), "exited with code 137")
+	assert.Equal(t, composeContainer{State: "created"}.status(), "created")
+}
+
 func Test_Compose_upCommand(t *testing.T) {
 	service := &Service{cacheDirectory: "/cache"}
 

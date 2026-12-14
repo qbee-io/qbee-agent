@@ -1,6 +1,14 @@
 package configuration
 
-import "path/filepath"
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"go.qbee.io/agent/app/utils"
+)
 
 // Compose controls docker compose projects running in the system.
 type Compose struct {
@@ -59,4 +67,117 @@ func (c Compose) upCommand(service *Service) []string {
 		"--timestamps",
 		"--force-recreate",
 	)
+}
+
+// Labels set by docker compose on containers it manages (all present since docker compose v2.0.0).
+const (
+	composeProjectLabel    = "com.docker.compose.project"
+	composeServiceLabel    = "com.docker.compose.service"
+	composeConfigHashLabel = "com.docker.compose.config-hash"
+	composeOneOffLabel     = "com.docker.compose.oneoff"
+	composeConfigFiles     = "com.docker.compose.project.config_files"
+)
+
+// composeContainer is a container belonging to a compose project.
+type composeContainer struct {
+	Name       string
+	Service    string
+	ConfigHash string
+
+	// ConfigFiles are the compose files the container was deployed from (comma separated).
+	ConfigFiles string
+
+	// State is the state of the container (e.g. running, exited), with the exit code of its last run.
+	State    string
+	ExitCode int
+}
+
+// status describes the state of the container, e.g. "exited with code 137".
+func (c composeContainer) status() string {
+	if c.State == "exited" {
+		return fmt.Sprintf("exited with code %d", c.ExitCode)
+	}
+
+	return c.State
+}
+
+// UnmarshalJSON reads the container from the output of `docker inspect`, which podman (e.g. as the docker command)
+// produces in the same format.
+func (c *composeContainer) UnmarshalJSON(data []byte) error {
+	var inspection struct {
+		Name   string `json:"Name"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+		State struct {
+			Status   string `json:"Status"`
+			ExitCode int    `json:"ExitCode"`
+		} `json:"State"`
+	}
+
+	if err := json.Unmarshal(data, &inspection); err != nil {
+		return err
+	}
+
+	labels := inspection.Config.Labels
+
+	*c = composeContainer{
+		// docker prefixes container names with a slash, podman doesn't
+		Name:        strings.TrimPrefix(inspection.Name, "/"),
+		Service:     labels[composeServiceLabel],
+		ConfigHash:  labels[composeConfigHashLabel],
+		ConfigFiles: labels[composeConfigFiles],
+		State:       strings.ToLower(inspection.State.Status),
+		ExitCode:    inspection.State.ExitCode,
+	}
+
+	return nil
+}
+
+// listContainers returns all containers (in any state) belonging to the compose project, except one-off containers
+// (started with `docker compose run`), which are not part of the deployed project.
+//
+// The containers are read with `docker inspect`, which is plain JSON with the labels as a map, rather than with
+// templates for `docker ps --format`. Template fields differ between versions (e.g. .State requires docker 20.10 and
+// .Label requires podman 5.0), and the JSON output of `docker ps` has all labels in one comma separated string,
+// while label values can contain commas (e.g. composeConfigFiles).
+func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) { //nolint:unused // used by drift detection (#209)
+	listCommand := []string{
+		"docker",
+		"ps",
+		"--all",
+		"--quiet",
+		"--no-trunc",
+		"--filter",
+		fmt.Sprintf("label=%s=%s", composeProjectLabel, c.Name),
+		"--filter",
+		fmt.Sprintf("label=%s=False", composeOneOffLabel),
+	}
+
+	output, err := utils.RunCommand(ctx, listCommand)
+	if err != nil {
+		return nil, err
+	}
+
+	containerIDs := strings.Fields(string(output))
+	if len(containerIDs) == 0 {
+		return []composeContainer{}, nil
+	}
+
+	output, err = utils.RunCommand(ctx, append([]string{"docker", "inspect", "--type", "container"}, containerIDs...))
+	if err != nil {
+		return nil, err
+	}
+
+	return parseComposeContainers(output)
+}
+
+// parseComposeContainers parses the output of `docker inspect` for compose containers (see UnmarshalJSON).
+func parseComposeContainers(output []byte) ([]composeContainer, error) {
+	containers := make([]composeContainer, 0)
+	if err := json.Unmarshal(output, &containers); err != nil {
+		return nil, fmt.Errorf("cannot parse container inspection: %w", err)
+	}
+
+	return containers, nil
 }
