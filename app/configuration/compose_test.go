@@ -105,6 +105,19 @@ func Test_canonicalJSON(t *testing.T) {
 	assert.True(t, err != nil)
 }
 
+func Test_resolvedChecksum(t *testing.T) {
+	// JSON output of different compose versions with the same content has the same checksum
+	a := resolvedChecksum([]byte(`{"services": {"web": {"image": "nginx"}}, "name": "p"}`))
+	b := resolvedChecksum([]byte("{\n  \"name\": \"p\",\n  \"services\": {\"web\": {\"image\": \"nginx\"}}\n}\n"))
+	assert.Equal(t, a, b)
+
+	// docker compose v2.25.0 renders YAML even with --format json, which is used as it is
+	yaml := []byte("name: p\nservices:\n  web:\n    image: nginx\n")
+	assert.Equal(t, resolvedChecksum(yaml), resolvedChecksum(yaml))
+	assert.NotEqual(t, resolvedChecksum(yaml), resolvedChecksum([]byte("name: p\nservices:\n  web:\n    image: redis\n")))
+	assert.NotEqual(t, resolvedChecksum(yaml), a)
+}
+
 func Test_newComposeDeployedState(t *testing.T) {
 	containers := []composeContainer{
 		{Name: "p-web-1", Service: "web", ConfigHash: "hash-web"},
