@@ -47,18 +47,21 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 // WriteFileAtomicRoot replaces the file name in root with data, so that the file has either its previous or its new
 // contents, also after a crash or a power loss.
 //
-// It follows git's lockfile API (https://git-scm.com/docs/api-lockfile):
-//  1. "<name>.lock" is created exclusively (O_EXCL).
-//  2. The data is written to the lock file and synced to disk.
-//  3. The lock file is renamed over the file, and the directory is synced, so that the rename is durable as well.
+// It follows git's lockfile API (https://git-scm.com/docs/api-lockfile): the new contents are written to a separate
+// file, "<name>.lock", which then replaces the file in a single rename. The steps are:
+//  1. Lock the directory, so that only one write runs in it at a time (see lockDirectory).
+//  2. Remove "<name>.lock" if it exists. No other write is running, so it was left by a write that was interrupted
+//     by a crash or power loss.
+//  3. Create "<name>.lock", write the data to it and sync it to disk.
+//  4. Rename "<name>.lock" to name, and sync the directory, so that the rename is on disk as well.
 //
-// If writing fails, the lock file is removed and the file is left unchanged.
+// If writing fails, "<name>.lock" is removed and the file is left unchanged.
 //
-// Unlike git, concurrent writes are serialized with an advisory lock (flock) on the directory, held for the whole
-// write. The kernel releases it when its process exits, so it can't be left behind by a crash. A lock file found
-// while holding it was therefore left by an interrupted write, and is removed.
+// Git uses the existence of "<name>.lock" as the lock, and refuses to write while it exists. That doesn't work for
+// the agent: a "<name>.lock" left by a power loss would block writing the file forever. The directory lock is
+// released by the kernel when the process exits, so it can't be left behind, and it makes step 2 safe.
 //
-// All operations go through root, so symlinks can't redirect the write outside of it. The lock file is created with
+// All operations go through root, so symlinks can't redirect the write outside of it. "<name>.lock" is created with
 // O_NOFOLLOW, and the rename replaces a symlink at name instead of following it.
 func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMode) error {
 	lockName := name + ".lock"
@@ -69,16 +72,19 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 	}
 	defer func() { _ = dir.Close() }()
 
-	if err := flock(dir, unix.LOCK_EX); err != nil {
+	// 1. lock the directory
+	unlock, err := lockDirectory(dir)
+	if err != nil {
 		return fmt.Errorf("error locking directory: %w", err)
 	}
-	defer func() { _ = flock(dir, unix.LOCK_UN) }()
+	defer unlock()
 
-	// remove a lock file left by an interrupted write (a symlink is removed, not followed)
+	// 2. remove a lock file left by an interrupted write (a symlink is removed, not followed)
 	if err := root.Remove(lockName); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("error removing stale lock file %s: %w", lockName, err)
 	}
 
+	// 3. write the new contents to the lock file
 	lockFile, err := root.OpenFile(lockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, perm)
 	if err != nil {
 		return fmt.Errorf("error creating lock file %s: %w", lockName, err)
@@ -90,6 +96,7 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 	}
 	closeErr := lockFile.Close()
 
+	// 4. replace the file with the lock file
 	if writeErr == nil && closeErr == nil {
 		writeErr = root.Rename(lockName, name)
 	}
@@ -106,12 +113,26 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 	return nil
 }
 
-// flock applies the advisory lock operation how to file, retrying when interrupted by a signal.
-func flock(file *os.File, how int) error {
+// lockDirectory waits until this process holds the lock on dir, and returns a function that releases it.
+//
+// It uses flock(2). The lock only excludes other callers of lockDirectory: it doesn't prevent other access to the
+// directory. Separately opened descriptors of the same directory exclude each other, also within one process. The
+// kernel releases the lock when the process exits, so a crash can't leave it behind.
+func lockDirectory(dir *os.File) (unlock func(), err error) {
+	fd := int(dir.Fd())
+
 	for {
-		err := unix.Flock(int(file.Fd()), how)
+		err = unix.Flock(fd, unix.LOCK_EX)
+
+		// a signal arriving while waiting for the lock interrupts the wait (EINTR), so wait again
 		if !errors.Is(err, unix.EINTR) {
-			return err
+			break
 		}
 	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return func() { _ = unix.Flock(fd, unix.LOCK_UN) }, nil
 }
