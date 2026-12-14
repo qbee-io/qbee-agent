@@ -1,5 +1,7 @@
 package configuration
 
+import "path/filepath"
+
 // Compose controls docker compose projects running in the system.
 type Compose struct {
 	// Name of the project.
@@ -29,3 +31,32 @@ type Compose struct {
 const composeFile = "compose.yml"
 const composeContext = "context"
 const dockerComposeTimeout = "60"
+
+// baseCommand returns the docker compose command prefix for the project, using the given compose file
+// (relative to the project directory).
+func (c Compose) baseCommand(service *Service, file string) []string {
+	return []string{
+		"docker",
+		"compose",
+		"--project-name",
+		c.Name,
+		"--project-directory",
+		filepath.Join(c.getProjectDirectory(service), composeContext),
+		"--file",
+		filepath.Join(c.getProjectDirectory(service), file),
+	}
+}
+
+// upCommand returns the command which brings the project into the desired state.
+func (c Compose) upCommand(service *Service) []string {
+	return append(c.baseCommand(service, composeFile),
+		"up",
+		"--build",
+		"--remove-orphans",
+		"--wait",
+		"--timeout",
+		dockerComposeTimeout,
+		"--timestamps",
+		"--force-recreate",
+	)
+}
