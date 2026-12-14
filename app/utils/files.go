@@ -22,17 +22,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-// StaleLockAge is the age after which a lock file of WriteFileAtomic is considered left by an interrupted write.
-// Writing a lock file takes milliseconds, so a lock file older than this isn't held by a running write.
-const StaleLockAge = time.Minute
-
-// ErrLocked is returned by WriteFileAtomic when the file is being written by another process.
-var ErrLocked = errors.New("file is locked by another write")
 
 // WriteFileAtomic replaces the file at path with data, so that the file has either its previous or its new contents,
 // also after a crash or a power loss. The directory of path must exist.
@@ -56,23 +48,40 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 // contents, also after a crash or a power loss.
 //
 // It follows git's lockfile API (https://git-scm.com/docs/api-lockfile):
-//  1. "<name>.lock" is created exclusively (O_EXCL), which locks the file against concurrent writes.
+//  1. "<name>.lock" is created exclusively (O_EXCL).
 //  2. The data is written to the lock file and synced to disk.
 //  3. The lock file is renamed over the file, and the directory is synced, so that the rename is durable as well.
 //
-// If writing fails, the lock file is removed and the file is left unchanged. If the lock file exists, ErrLocked is
-// returned, unless the lock file was left by an interrupted write: it isn't a regular file, or its modification
-// time is more than StaleLockAge away from now. The time is compared in both directions, as devices without a
-// real-time clock may boot with a clock that is behind the time the lock file was created at.
+// If writing fails, the lock file is removed and the file is left unchanged.
+//
+// Unlike git, concurrent writes are serialized with an advisory lock (flock) on the directory, held for the whole
+// write. The kernel releases it when its process exits, so it can't be left behind by a crash. A lock file found
+// while holding it was therefore left by an interrupted write, and is removed.
 //
 // All operations go through root, so symlinks can't redirect the write outside of it. The lock file is created with
 // O_NOFOLLOW, and the rename replaces a symlink at name instead of following it.
 func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMode) error {
 	lockName := name + ".lock"
 
-	lockFile, err := createLockFile(root, lockName, perm)
+	dir, err := root.Open(".")
 	if err != nil {
-		return err
+		return fmt.Errorf("error opening directory: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+
+	if err := flock(dir, unix.LOCK_EX); err != nil {
+		return fmt.Errorf("error locking directory: %w", err)
+	}
+	defer func() { _ = flock(dir, unix.LOCK_UN) }()
+
+	// remove a lock file left by an interrupted write (a symlink is removed, not followed)
+	if err := root.Remove(lockName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("error removing stale lock file %s: %w", lockName, err)
+	}
+
+	lockFile, err := root.OpenFile(lockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, perm)
+	if err != nil {
+		return fmt.Errorf("error creating lock file %s: %w", lockName, err)
 	}
 
 	_, writeErr := lockFile.Write(data)
@@ -90,12 +99,6 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 		return errors.Join(writeErr, closeErr)
 	}
 
-	dir, err := root.Open(".")
-	if err != nil {
-		return fmt.Errorf("error opening directory to sync it: %w", err)
-	}
-	defer func() { _ = dir.Close() }()
-
 	if err := dir.Sync(); err != nil {
 		return fmt.Errorf("error syncing directory: %w", err)
 	}
@@ -103,28 +106,12 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 	return nil
 }
 
-// createLockFile creates the lock file lockName in root, replacing a stale lock file (see WriteFileAtomicRoot).
-func createLockFile(root *os.Root, lockName string, perm os.FileMode) (*os.File, error) {
-	const flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL | unix.O_NOFOLLOW
-
-	lockFile, err := root.OpenFile(lockName, flags, perm)
-	if !errors.Is(err, fs.ErrExist) {
-		return lockFile, err
+// flock applies the advisory lock operation how to file, retrying when interrupted by a signal.
+func flock(file *os.File, how int) error {
+	for {
+		err := unix.Flock(int(file.Fd()), how)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
 	}
-
-	info, err := root.Lstat(lockName)
-	if err != nil {
-		return nil, fmt.Errorf("error checking lock file %s: %w", lockName, err)
-	}
-
-	if info.Mode().IsRegular() && time.Since(info.ModTime()).Abs() <= StaleLockAge {
-		return nil, fmt.Errorf("%s: %w", lockName, ErrLocked)
-	}
-
-	// a symlink is removed, not followed
-	if err := root.Remove(lockName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("error removing stale lock file %s: %w", lockName, err)
-	}
-
-	return root.OpenFile(lockName, flags, perm)
 }
