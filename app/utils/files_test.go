@@ -21,8 +21,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
-	"time"
 
 	"go.qbee.io/agent/app/utils/assert"
 )
@@ -41,16 +43,6 @@ func Test_WriteFileAtomic(t *testing.T) {
 		t.Helper()
 		_, err := os.Lstat(path + ".lock")
 		assert.True(t, errors.Is(err, fs.ErrNotExist))
-	}
-
-	// lockedFile returns the path of a file with contents "old" and a lock file modified at the given time
-	lockedFile := func(t *testing.T, modTime time.Time) string {
-		t.Helper()
-		path := filepath.Join(t.TempDir(), "state.json")
-		assert.NoError(t, os.WriteFile(path, []byte("old"), perm))
-		assert.NoError(t, os.WriteFile(path+".lock", []byte("partial"), perm))
-		assert.NoError(t, os.Chtimes(path+".lock", modTime, modTime))
-		return path
 	}
 
 	t.Run("creates file with requested permissions", func(t *testing.T) {
@@ -82,18 +74,10 @@ func Test_WriteFileAtomic(t *testing.T) {
 		assert.True(t, WriteFileAtomic(path, []byte("data"), perm) != nil)
 	})
 
-	t.Run("fails while another write holds the lock", func(t *testing.T) {
-		path := lockedFile(t, time.Now())
-
-		err := WriteFileAtomic(path, []byte("data"), perm)
-		assert.True(t, errors.Is(err, ErrLocked))
-
-		assertContents(t, path, "old")
-		assertContents(t, path+".lock", "partial")
-	})
-
 	t.Run("replaces lock file left by an interrupted write", func(t *testing.T) {
-		path := lockedFile(t, time.Now().Add(-2*StaleLockAge))
+		path := filepath.Join(t.TempDir(), "state.json")
+		assert.NoError(t, os.WriteFile(path, []byte("old"), perm))
+		assert.NoError(t, os.WriteFile(path+".lock", []byte("partial"), perm))
 
 		assert.NoError(t, WriteFileAtomic(path, []byte("data"), perm))
 
@@ -101,12 +85,36 @@ func Test_WriteFileAtomic(t *testing.T) {
 		assertNoLockFile(t, path)
 	})
 
-	t.Run("replaces lock file from the future after the clock went back", func(t *testing.T) {
-		path := lockedFile(t, time.Now().Add(2*StaleLockAge))
+	t.Run("serializes concurrent writes with a lock file left by an interrupted write", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.json")
+		assert.NoError(t, os.WriteFile(path+".lock", []byte("partial"), perm))
 
-		assert.NoError(t, WriteFileAtomic(path, []byte("data"), perm))
+		const writers = 20
+		payloads := make(map[string]bool, writers)
+		errs := make(chan error, writers)
+		var wg sync.WaitGroup
 
-		assertContents(t, path, "data")
+		for i := range writers {
+			payload := strings.Repeat(strconv.Itoa(i)+",", 50000)
+			payloads[payload] = true
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- WriteFileAtomic(path, []byte(payload), perm)
+			}()
+		}
+
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			assert.NoError(t, err)
+		}
+
+		got, err := os.ReadFile(path)
+		assert.NoError(t, err)
+		assert.True(t, payloads[string(got)])
 		assertNoLockFile(t, path)
 	})
 
