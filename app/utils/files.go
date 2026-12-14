@@ -64,7 +64,9 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 //  3. Create "<name>.lock", write the data to it and sync it to disk.
 //  4. Rename "<name>.lock" to name, and sync the directory, so that the rename is on disk as well.
 //
-// If writing fails, "<name>.lock" is removed and the file is left unchanged.
+// If writing fails, "<name>.lock" is removed and the file is left unchanged. If only syncing the directory in step 4
+// fails, the file has already been replaced, but the replacement may not survive a power loss. An error is returned
+// in that case too, as the write isn't durable. Writing the same data again is safe.
 //
 // Git uses the existence of "<name>.lock" as the lock, and refuses to write while it exists. That doesn't work for
 // the agent: a "<name>.lock" left by a power loss would block writing the file forever. The directory lock is
@@ -128,7 +130,7 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 	}
 
 	if err := dir.Sync(); err != nil {
-		return fmt.Errorf("error syncing directory: %w", err)
+		return fmt.Errorf("file replaced, but syncing the directory failed: %w", err)
 	}
 
 	return nil
