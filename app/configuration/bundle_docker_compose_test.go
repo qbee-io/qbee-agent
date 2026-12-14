@@ -178,8 +178,18 @@ func Test_ComposeWithParams(t *testing.T) {
 }
 
 func Test_ComposeWithBuildContext(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			testComposeWithBuildContext(t, version)
+		})
+	}
+}
 
+func testComposeWithBuildContext(t *testing.T, composeVersion string) {
 	r := runner.New(t)
+	useComposeVersion(t, r, composeVersion)
+
+	defer r.MustExec("docker", "compose", "-p", "project-a", "down", "--remove-orphans", "--volumes", "--timeout", "60", "--rmi", "all")
 
 	dockerComposeBundle := configuration.DockerComposeBundle{
 		Projects: []configuration.Compose{
@@ -241,7 +251,6 @@ func Test_ComposeWithBuildContext(t *testing.T) {
 		"[INFO] Started compose project project-a",
 	}
 	assert.Equal(t, reports, expectedReports)
-	r.MustExec("docker", "compose", "-p", "project-b", "down", "--remove-orphans", "--volumes", "--timeout", "60", "--rmi", "all")
 }
 
 func Test_ComposeWithPreCondition(t *testing.T) {
@@ -322,8 +331,16 @@ func Test_ComposeWithSkipRestart(t *testing.T) {
 }
 
 func Test_ComposeWithClean(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			testComposeWithClean(t, version)
+		})
+	}
+}
 
+func testComposeWithClean(t *testing.T, composeVersion string) {
 	r := runner.New(t)
+	useComposeVersion(t, r, composeVersion)
 
 	dockerComposeBundle := configuration.DockerComposeBundle{
 		Projects: []configuration.Compose{
@@ -361,4 +378,32 @@ func Test_ComposeWithClean(t *testing.T) {
 	exists := strings.Contains(string(output), "project-a")
 
 	assert.False(t, exists)
+}
+
+// legacyComposeVersion is an older docker compose version installed in the test image next to the latest one
+// (see Dockerfile). It's the version shipped with Yocto scarthgap.
+const legacyComposeVersion = "2.26.0"
+
+// composeVersions are the docker compose versions the compose tests are run with ("" is the latest version).
+var composeVersions = []string{"", legacyComposeVersion}
+
+// composeVersionName returns the subtest name for the given docker compose version.
+func composeVersionName(version string) string {
+	if version == "" {
+		return "latest"
+	}
+	return "v" + version
+}
+
+// useComposeVersion switches docker compose in the runner container to the given version ("" is the latest
+// version). This only affects the given runner, as each runner has its own container.
+func useComposeVersion(t *testing.T, r *runner.Runner, version string) {
+	if version == "" {
+		return
+	}
+
+	r.MustExec("ln", "-sf", "/usr/local/lib/docker-compose/"+version+"/docker-compose",
+		"/usr/libexec/docker/cli-plugins/docker-compose")
+
+	assert.Equal(t, strings.TrimSpace(string(r.MustExec("docker", "compose", "version", "--short"))), version)
 }
