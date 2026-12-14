@@ -401,7 +401,7 @@ func downloadStateFileCompare(
 			return false, err
 		}
 
-		if err := writeFileAnchored(stateFilePath, stateBytes, 0700, 0600); err != nil {
+		if err := writeFileAtomic(stateFilePath, stateBytes, 0700, 0600); err != nil {
 			return false, err
 		}
 	}
