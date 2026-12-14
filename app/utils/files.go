@@ -61,9 +61,16 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 // the agent: a "<name>.lock" left by a power loss would block writing the file forever. The directory lock is
 // released by the kernel when the process exits, so it can't be left behind, and it makes step 2 safe.
 //
+// name must be a file directly in root, not a path: the directory that is locked and synced is root, so it has to
+// be the directory containing the file. Use WriteFileAtomic for paths.
+//
 // All operations go through root, so symlinks can't redirect the write outside of it. "<name>.lock" is created with
 // O_NOFOLLOW, and the rename replaces a symlink at name instead of following it.
 func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	if name == "" || name == "." || name == ".." || name != filepath.Base(name) {
+		return fmt.Errorf("%q is not a file name", name)
+	}
+
 	lockName := name + ".lock"
 
 	dir, err := root.Open(".")
