@@ -69,6 +69,20 @@ func Test_parseComposeContainers(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, containers, []composeContainer{{Name: "p-web-1", State: "running"}})
 
+	// containers of scheduled jobs (docker compose v5.8+) are skipped
+	jobOutput := `[{
+		"Name": "/p-web-1", "State": {"Status": "running"},
+		"Config": {"Labels": {"com.docker.compose.service": "web", "com.docker.compose.oneoff": "False"}}
+	}, {
+		"Name": "/p-backup-1a2b", "State": {"Status": "exited"},
+		"Config": {"Labels": {"com.docker.compose.service": "backup", "com.docker.compose.oneoff": "False",
+			"com.docker.job.id": "backup-1a2b"}}
+	}]`
+
+	containers, err = parseComposeContainers([]byte(jobOutput))
+	assert.NoError(t, err)
+	assert.Equal(t, containers, []composeContainer{{Name: "p-web-1", Service: "web", State: "running"}})
+
 	_, err = parseComposeContainers([]byte("p-web-1\tweb\n"))
 	assert.NotEmpty(t, err)
 }
