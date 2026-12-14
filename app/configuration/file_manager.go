@@ -703,69 +703,23 @@ func writeFileAnchored(path string, data []byte, dirPermission, filePermission o
 }
 
 // writeFileAtomic replaces the file at path with data, so that the file has either its previous or its new contents,
-// also after a crash or a power loss. Used for agent-managed state files whose directory may not exist yet.
+// also after a crash or a power loss (see utils.WriteFileAtomicRoot). Used for agent-managed state files whose
+// directory may not exist yet.
 //
-// It follows git's lockfile API (https://git-scm.com/docs/api-lockfile): the data is written to "<name>.lock", which
-// is created exclusively and synced to disk, and then renamed over the file. The directory is synced afterwards, so
-// that the rename is durable as well. If writing fails, the lock file is removed and the file is left unchanged.
-// A lock file left by an interrupted write is removed first: the agent's execution lock (see acquireLock) ensures
-// that only one agent process writes state files.
-//
-// Like writeFileAnchored, the directory is opened via makeDirectoriesAnchored and all operations go through that
-// os.Root, so a directory component can't be swapped for a symlink to redirect the write (CWE-59, CWE-367). The lock
-// file is created with O_EXCL|O_NOFOLLOW, and the rename replaces a symlink at the destination instead of following
-// it.
+// Like writeFileAnchored, the directory is opened via makeDirectoriesAnchored and the write goes through that
+// os.Root, so a directory component can't be swapped for a symlink to redirect the write (CWE-59, CWE-367).
 func writeFileAtomic(path string, data []byte, dirPermission, filePermission os.FileMode) error {
-	name := filepath.Base(path)
-	lockName := name + ".lock"
-
 	root, err := makeDirectoriesAnchored(filepath.Dir(path), dirPermission, os.Geteuid(), os.Getegid())
 	if err != nil {
 		return fmt.Errorf("error opening directory for %s: %w", path, err)
 	}
 	defer func() { _ = root.Close() }()
 
-	// remove a lock file left by an interrupted write (a symlink is removed, not followed)
-	if err := root.Remove(lockName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("error removing stale lock file for %s: %w", path, err)
-	}
-
-	lockFile, err := root.OpenFile(lockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, filePermission)
-	if err != nil {
-		return fmt.Errorf("error creating lock file for %s: %w", path, err)
-	}
-
-	_, writeErr := lockFile.Write(data)
-	if writeErr == nil {
-		writeErr = lockFile.Sync()
-	}
-	closeErr := lockFile.Close()
-
-	if writeErr == nil && closeErr == nil {
-		writeErr = root.Rename(lockName, name)
-	}
-
-	if writeErr != nil || closeErr != nil {
-		_ = root.Remove(lockName)
-		return fmt.Errorf("error writing file %s: %w", path, errors.Join(writeErr, closeErr))
-	}
-
-	if err := syncRootDirectory(root); err != nil {
-		return fmt.Errorf("error syncing directory of %s: %w", path, err)
+	if err := utils.WriteFileAtomicRoot(root, filepath.Base(path), data, filePermission); err != nil {
+		return fmt.Errorf("error writing file %s: %w", path, err)
 	}
 
 	return nil
-}
-
-// syncRootDirectory syncs the directory of root to disk.
-func syncRootDirectory(root *os.Root) error {
-	dir, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-
-	return dir.Sync()
 }
 
 // isFileReady returns true if provided file exists and has expected contents.
