@@ -134,6 +134,16 @@ func Test_WriteFileAtomic(t *testing.T) {
 		assert.True(t, errors.Is(err, fs.ErrNotExist))
 	})
 
+	t.Run("rejects path ending with a separator", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "sub")
+		assert.NoError(t, os.Mkdir(dir, 0700))
+
+		assert.True(t, WriteFileAtomic(dir+"/", []byte("data"), perm) != nil)
+
+		_, err := os.Lstat(filepath.Join(dir, "sub"))
+		assert.True(t, errors.Is(err, fs.ErrNotExist))
+	})
+
 	t.Run("rejects names reserved for lock files", func(t *testing.T) {
 		base := t.TempDir()
 		path := filepath.Join(base, "state.lock")
