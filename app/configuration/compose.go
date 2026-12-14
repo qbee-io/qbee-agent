@@ -303,6 +303,10 @@ const (
 	composeConfigHashLabel = "com.docker.compose.config-hash"
 	composeOneOffLabel     = "com.docker.compose.oneoff"
 	composeConfigFiles     = "com.docker.compose.project.config_files"
+
+	// composeJobLabel marks containers of scheduled jobs (docker compose v5.8+). They are labeled as regular (not
+	// one-off) containers of a service named after the job, which isn't a service of the project.
+	composeJobLabel = "com.docker.job.id"
 )
 
 // composeContainer is a container belonging to a compose project.
@@ -317,6 +321,9 @@ type composeContainer struct {
 	// State is the state of the container (e.g. running, exited), with the exit code of its last run.
 	State    string
 	ExitCode int
+
+	// job is set for containers of scheduled jobs, which aren't part of the deployed project.
+	job bool
 }
 
 // status describes the state of the container, e.g. "exited with code 137".
@@ -356,6 +363,7 @@ func (c *composeContainer) UnmarshalJSON(data []byte) error {
 		ConfigFiles: labels[composeConfigFiles],
 		State:       strings.ToLower(inspection.State.Status),
 		ExitCode:    inspection.State.ExitCode,
+		job:         labels[composeJobLabel] != "",
 	}
 
 	return nil
@@ -401,9 +409,17 @@ func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error)
 
 // parseComposeContainers parses the output of `docker inspect` for compose containers (see UnmarshalJSON).
 func parseComposeContainers(output []byte) ([]composeContainer, error) {
-	containers := make([]composeContainer, 0)
-	if err := json.Unmarshal(output, &containers); err != nil {
+	inspected := make([]composeContainer, 0)
+	if err := json.Unmarshal(output, &inspected); err != nil {
 		return nil, fmt.Errorf("cannot parse container inspection: %w", err)
+	}
+
+	// containers of scheduled jobs come and go on their own schedule, so they aren't part of the project's state
+	containers := make([]composeContainer, 0, len(inspected))
+	for _, container := range inspected {
+		if !container.job {
+			containers = append(containers, container)
+		}
 	}
 
 	return containers, nil
@@ -487,9 +503,12 @@ func (c Compose) compareState(
 ) []string {
 	drift := make([]string, 0)
 
+	// a pending deployment has no services recorded, so comparing the containers would only list them all
 	if deployed.ResolvedChecksum == "" {
-		drift = append(drift, "the last deployment of the project didn't complete")
-	} else if deployed.ResolvedChecksum != resolvedChecksum {
+		return []string{"the last deployment of the project didn't complete"}
+	}
+
+	if deployed.ResolvedChecksum != resolvedChecksum {
 		drift = append(drift, "compose configuration changed since the project was deployed")
 	}
 
