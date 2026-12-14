@@ -78,6 +78,44 @@ func Test_composeContainer_status(t *testing.T) {
 	assert.Equal(t, composeContainer{State: "created"}.status(), "created")
 }
 
+func Test_canonicalJSON(t *testing.T) {
+	// the same document with differently ordered keys and whitespace, as produced by different compose versions
+	a := []byte(`{"services": {"web": {"image": "nginx", "command": null, "cpus": 0.5}}, "name": "p"}`)
+	b := []byte("{\n  \"name\": \"p\",\n  \"services\": {\n    \"web\": {\"cpus\": 0.5, \"command\": null, \"image\": \"nginx\"}\n  }\n}\n")
+
+	canonicalA, err := canonicalJSON(a)
+	assert.NoError(t, err)
+	canonicalB, err := canonicalJSON(b)
+	assert.NoError(t, err)
+
+	assert.Equal(t, string(canonicalA), `{"name":"p","services":{"web":{"command":null,"cpus":0.5,"image":"nginx"}}}`)
+	assert.Equal(t, string(canonicalB), string(canonicalA))
+
+	// numbers keep their precision, list order and special characters are kept
+	canonical, err := canonicalJSON([]byte(`{"mem": 12345678901234567890, "cmd": ["b", "a"], "env": "a<b&c>d=$$"}`))
+	assert.NoError(t, err)
+	assert.Equal(t, string(canonical), `{"cmd":["b","a"],"env":"a<b&c>d=$$","mem":12345678901234567890}`)
+
+	_, err = canonicalJSON([]byte(`{"a": 1`))
+	assert.True(t, err != nil)
+
+	_, err = canonicalJSON([]byte(`{"a": 1} {"b": 2}`))
+	assert.True(t, err != nil)
+}
+
+func Test_resolvedChecksum(t *testing.T) {
+	// JSON output of different compose versions with the same content has the same checksum
+	a := resolvedChecksum([]byte(`{"services": {"web": {"image": "nginx"}}, "name": "p"}`))
+	b := resolvedChecksum([]byte("{\n  \"name\": \"p\",\n  \"services\": {\"web\": {\"image\": \"nginx\"}}\n}\n"))
+	assert.Equal(t, a, b)
+
+	// docker compose v2.25.0 renders YAML even with --format json, which is used as it is
+	yaml := []byte("name: p\nservices:\n  web:\n    image: nginx\n")
+	assert.Equal(t, resolvedChecksum(yaml), resolvedChecksum(yaml))
+	assert.NotEqual(t, resolvedChecksum(yaml), resolvedChecksum([]byte("name: p\nservices:\n  web:\n    image: redis\n")))
+	assert.NotEqual(t, resolvedChecksum(yaml), a)
+}
+
 func Test_Compose_upCommand(t *testing.T) {
 	service := &Service{cacheDirectory: "/cache"}
 

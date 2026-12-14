@@ -1,8 +1,12 @@
 package configuration
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -67,6 +71,72 @@ func (c Compose) upCommand(service *Service) []string {
 		"--timestamps",
 		"--force-recreate",
 	)
+}
+
+// resolve returns the checksum of the resolved configuration of the downloaded compose file.
+//
+// The resolved configuration is the output of `docker compose config`, which has variables interpolated and env_file
+// contents merged into the service environment. A change to any of these therefore changes the checksum, even if the
+// downloaded compose file didn't change. The output is only used for the checksum: it may contain secrets from
+// env_file, so it isn't written to disk, and the project is deployed from the downloaded compose file (see
+// upCommand). If an env_file changes between resolving and deploying the project, the next run re-applies it.
+//
+// The output of docker compose is not included in errors: it can contain values from env_file (e.g. a value with an
+// unterminated quote is repeated in the error), which may be secrets.
+func (c Compose) resolve(ctx context.Context, service *Service) (string, error) { //nolint:unused // used by drift detection (#209)
+	cmd := append(c.baseCommand(service, composeFile), "config", "--format", "json")
+
+	output, err := utils.NewCommand(ctx, cmd).Output()
+	if err != nil {
+		// exec.ExitError doesn't include the output of the command in its message
+		return "", fmt.Errorf("docker compose config failed (run it on the device for details): %w", err)
+	}
+
+	return resolvedChecksum(output), nil
+}
+
+// resolvedChecksum returns the checksum of the output of `docker compose config`.
+//
+// The checksum is taken over a canonical form of the output (see canonicalJSON), as docker compose versions order the
+// keys differently. Otherwise, upgrading docker compose would change the checksum, and re-apply the project, even
+// when the configuration is the same. Docker compose v2.25.0 renders YAML even with `--format json`, so output which
+// isn't JSON is used as it is. It's still the same on every run, so only an upgrade from that version re-applies the
+// project once.
+func resolvedChecksum(output []byte) string {
+	resolved, err := canonicalJSON(output)
+	if err != nil {
+		resolved = output
+	}
+
+	checksum := sha256.Sum256(resolved)
+
+	return hex.EncodeToString(checksum[:])
+}
+
+// canonicalJSON returns the JSON document in a canonical form: object keys sorted, without insignificant whitespace.
+// Numbers are kept as they are (not converted to floating point).
+func canonicalJSON(data []byte) ([]byte, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+
+	var document any
+	if err := decoder.Decode(&document); err != nil {
+		return nil, err
+	}
+
+	if decoder.More() {
+		return nil, errors.New("unexpected data after JSON document")
+	}
+
+	// encoding/json sorts the keys of maps
+	var canonical bytes.Buffer
+	encoder := json.NewEncoder(&canonical)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(document); err != nil {
+		return nil, err
+	}
+
+	return bytes.TrimSuffix(canonical.Bytes(), []byte("\n")), nil
 }
 
 // Labels set by docker compose on containers it manages (all present since docker compose v2.0.0).
