@@ -348,17 +348,6 @@ func Test_Compose_compareState(t *testing.T) {
 			expected: []string{"container p-web-1 of service web has a different configuration than deployed"},
 		},
 		{
-			name:     "container recreated from another compose file",
-			deployed: deployedState("sum", 1),
-			containers: []composeContainer{
-				{Name: "p-web-1", Service: "web", ConfigHash: "hash-web", ConfigFiles: "/tmp/other.yml", State: "running"},
-				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", ConfigFiles: "/p/compose.yml", State: "running"},
-			},
-			expected: []string{
-				"container p-web-1 of service web was deployed from another compose file (/tmp/other.yml)",
-			},
-		},
-		{
 			name:     "containers without labels",
 			deployed: deployedState("sum", 1),
 			containers: []composeContainer{
@@ -458,7 +447,7 @@ func Test_Compose_compareState(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := Compose{Name: "p", SkipRestart: tt.skipRestart}
-			assert.Equal(t, c.compareState("/p/compose.yml", "sum", tt.deployed, tt.containers), tt.expected)
+			assert.Equal(t, c.compareState("sum", tt.deployed, tt.containers), tt.expected)
 		})
 	}
 }
