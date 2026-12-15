@@ -200,12 +200,13 @@ func Test_lockDirectory(t *testing.T) {
 		path := filepath.Join(dir, "state.json")
 
 		release := holdLock(t, dir)
+		// start timing before the releaser, so the measured wait can't be shorter than its delay
+		start := time.Now()
 		go func() {
 			time.Sleep(50 * time.Millisecond)
 			release()
 		}()
 
-		start := time.Now()
 		assert.NoError(t, WriteFileAtomic(path, []byte("data"), 0600))
 		assert.True(t, time.Since(start) >= 50*time.Millisecond)
 
