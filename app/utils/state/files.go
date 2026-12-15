@@ -176,7 +176,16 @@ func lockDirectory(dir *os.File) (unlock func(), err error) {
 // makeDirectory creates the directory path and its missing parents, like os.MkdirAll, so that they survive a power
 // loss: the parent of each directory it creates is synced, and so is the parent of path, also when path exists, for
 // the same reasons as in openNamespace.
+//
+// Parents that already exist aren't synced, as that would take an fsync of every directory up to the filesystem
+// root on every write. A parent created by an earlier call that crashed before syncing it may therefore not be
+// durable yet. That only happens while the agent creates the directories above its state directory, and the kernel
+// writes the parent to disk within seconds anyway: e.g. ext4 commits its journal every 5 seconds, and on ext4 and
+// XFS the next fsync commits it as well, since they journal all metadata changes together.
 func makeDirectory(path string) error {
+	// filepath.Dir of "state/" is "state", not its parent
+	path = filepath.Clean(path)
+
 	if err := createDirectory(path); err != nil {
 		return err
 	}
