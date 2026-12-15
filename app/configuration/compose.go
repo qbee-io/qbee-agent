@@ -220,8 +220,8 @@ func (c Compose) deployedStatePath(service *Service) string {
 }
 
 // loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
-// wasn't deployed by this version of the agent, or its state file was removed). A state which can't be parsed is returned as
-// an empty state, so that the project is re-applied.
+// wasn't deployed by this version of the agent, or its state file was removed). A state which can't be parsed is
+// returned as an empty state, so that the project is re-applied.
 func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) {
 	data, err := os.ReadFile(c.deployedStatePath(service))
 	if errors.Is(err, fs.ErrNotExist) {

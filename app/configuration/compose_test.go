@@ -464,5 +464,6 @@ func Test_Compose_upCommand(t *testing.T) {
 		"--project-directory", "/cache/" + DockerComposeDirectory + "/p/context",
 		"--file", "/cache/" + DockerComposeDirectory + "/p/compose.yml",
 	})
+	assert.True(t, slices.Contains(cmd, "up"))
 	assert.True(t, slices.Contains(cmd, "--force-recreate"))
 }
