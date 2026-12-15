@@ -367,6 +367,9 @@ func testComposeWithClean(t *testing.T, composeVersion string) {
 	}
 	assert.Equal(t, reports, expectedReports)
 
+	statePath := composeStatePath(r, "project-a")
+	r.MustExec("test", "-f", statePath)
+
 	dockerComposeBundle.Clean = true
 	dockerComposeBundle.Projects = []configuration.Compose{}
 
@@ -378,6 +381,15 @@ func testComposeWithClean(t *testing.T, composeVersion string) {
 	exists := strings.Contains(string(output), "project-a")
 
 	assert.False(t, exists)
+
+	// the deployed state is removed with the project
+	_, err := r.Exec("test", "-e", statePath)
+	assert.True(t, err != nil)
+}
+
+// composeStatePath returns the path of the file the deployed state of the project is recorded in (see package state).
+func composeStatePath(r *runner.Runner, project string) string {
+	return r.GetStateDirectory() + "/app_workdir/state/docker_compose/" + project + ".json"
 }
 
 func newComposeTestConfig(projects ...configuration.Compose) configuration.CommittedConfig {
@@ -709,7 +721,7 @@ func Test_ComposeFailedDeployment(t *testing.T) {
 }
 
 // Test_ComposeLegacyContainers verifies that containers deployed from the downloaded compose file without a recorded
-// state (by earlier agent versions, or after the state file was removed) are adopted, so upgrading the agent doesn't
+// state (by earlier agent versions, or after the state was removed) are adopted, so upgrading the agent doesn't
 // re-apply them, and that drift is detected after they are adopted.
 func Test_ComposeLegacyContainers(t *testing.T) {
 	tests := []struct {
@@ -748,16 +760,16 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 				reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Length(t, reports, 2)
 
-				// containers deployed by this agent version are adopted when the state file was removed
+				// containers deployed by this agent version are adopted when the state was removed
 				projectDir := r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project
-				r.MustExec("rm", projectDir+"/compose.state.json")
+				r.MustExec("rm", composeStatePath(r, project))
 
 				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
 				assert.Empty(t, reports)
 
 				// re-deploy the project from the downloaded compose file without a recorded state,
 				// as earlier agent versions did
-				r.MustExec("rm", projectDir+"/compose.state.json")
+				r.MustExec("rm", composeStatePath(r, project))
 				r.MustExec("docker", "compose",
 					"--project-name", project,
 					"--project-directory", projectDir+"/context",

@@ -11,12 +11,12 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"go.qbee.io/agent/app/utils"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 // Compose controls docker compose projects running in the system.
@@ -73,8 +73,6 @@ func (c Compose) validate() error {
 	}
 }
 
-const composeStateFile = "compose.state.json"
-
 // baseCommand returns the docker compose command prefix for the project, using the given compose file
 // (relative to the project directory).
 func (c Compose) baseCommand(service *Service, file string) []string {
@@ -111,7 +109,8 @@ func (c Compose) upCommand(service *Service) []string {
 
 // Detecting drift
 //
-// After deploying a project, the agent records the state docker compose deployed it in (composeDeployedState):
+// After deploying a project, the agent records the state docker compose deployed it in (composeDeployedState, see
+// package state):
 // the checksum of the resolved configuration it was deployed with, and the containers of each service with their
 // config hash labels (com.docker.compose.config-hash). On later runs, the project is re-applied when:
 //   - the resolved configuration changed, e.g. a changed env_file or variable (see resolve)
@@ -221,13 +220,13 @@ type composeDeployedService struct {
 
 // newComposeDeployedState returns the deployed state of a project with the given containers.
 func newComposeDeployedState(resolvedChecksum string, containers []composeContainer) *composeDeployedState {
-	state := &composeDeployedState{
+	deployed := &composeDeployedState{
 		ResolvedChecksum: resolvedChecksum,
 		Services:         make(map[string]composeDeployedService),
 	}
 
 	for _, container := range containers {
-		deployedService := state.Services[container.Service]
+		deployedService := deployed.Services[container.Service]
 		deployedService.Containers++
 
 		if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
@@ -235,45 +234,47 @@ func newComposeDeployedState(resolvedChecksum string, containers []composeContai
 			slices.Sort(deployedService.ConfigHashes)
 		}
 
-		state.Services[container.Service] = deployedService
+		deployed.Services[container.Service] = deployedService
 	}
 
-	return state
+	return deployed
 }
 
-// deployedStatePath returns the path of the file the deployed state of the project is recorded in.
-func (c Compose) deployedStatePath(service *Service) string {
-	return filepath.Join(c.getProjectDirectory(service), composeStateFile)
+// composeStateNamespace is the namespace of the deployed states of compose projects (see package state).
+const composeStateNamespace = "docker_compose"
+
+// deployedStateID returns the ID of the deployed state of the project (see package state).
+func deployedStateID(projectName string) string {
+	return composeStateNamespace + "/" + projectName
 }
 
 // loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
-// wasn't deployed by this version of the agent, or its state file was removed). A state which can't be parsed is
+// wasn't deployed by this version of the agent, or its state was removed). A state which can't be decoded is
 // returned as an empty state, so that the project is re-applied.
 func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) {
-	data, err := os.ReadFile(c.deployedStatePath(service))
+	deployed := new(composeDeployedState)
+
+	err := state.ReadState(service.stateDirectory, deployedStateID(c.Name), deployed)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return &composeDeployedState{}, nil
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
-	state := new(composeDeployedState)
-	if err := json.Unmarshal(data, state); err != nil {
-		return &composeDeployedState{}, nil
-	}
-
-	return state, nil
+	return deployed, nil
 }
 
 // saveDeployedState records the deployed state of the project.
-func (c Compose) saveDeployedState(service *Service, state *composeDeployedState) error {
-	data, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-
-	return writeFileAtomic(c.deployedStatePath(service), data, 0700, 0600)
+func (c Compose) saveDeployedState(service *Service, deployed *composeDeployedState) error {
+	return state.WriteState(service.stateDirectory, deployedStateID(c.Name), deployed)
 }
 
 // recordPendingDeployment records an empty state until the deployment completes, so that a recorded state always
@@ -439,7 +440,7 @@ func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChec
 // compareWithRecordedState compares the recorded state of the project with the containers, like detectDrift.
 //
 // A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
-// state file was removed. Containers deployed from the downloaded compose file are adopted as the deployed state, so
+// state was removed. Containers deployed from the downloaded compose file are adopted as the deployed state, so
 // that upgrading the agent doesn't re-apply all projects. They are still checked for their state (e.g. stopped).
 // Other projects without a state are applied, except projects without containers with skip_restart (see
 // missingStateDrift). An interrupted deployment always has a recorded (pending) state (see recordPendingDeployment).
