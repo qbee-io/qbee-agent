@@ -127,53 +127,46 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			continue
 		}
 
-		created, err := project.getResources(ctx, service)
-		if err != nil {
-			ReportError(ctx, err, "Cannot get resources for compose project %s", project.Name)
+		if err := project.apply(ctx, service, runningProjects); err != nil {
 			return err
 		}
-
-		restart := false
-		if runningProject, ok := runningProjects[project.Name]; ok {
-			restart = project.needsRestart(runningProject) && !project.SkipRestart
-		} else {
-			// if project is not running, we should start it
-			restart = !project.SkipRestart
-		}
-
-		if restart && !created {
-			ReportWarning(ctx, nil, "One or more containers in exited state for project %s. Restart scheduled", project.Name)
-		}
-
-		if created || restart {
-			dockerComposeStart := []string{
-				"docker",
-				"compose",
-				"--project-name",
-				project.Name,
-				"--project-directory",
-				filepath.Join(service.cacheDirectory, DockerComposeDirectory, project.Name, composeContext),
-				"--file",
-				filepath.Join(service.cacheDirectory, DockerComposeDirectory, project.Name, composeFile),
-				"up",
-				"--build",
-				"--remove-orphans",
-				"--wait",
-				"--timeout",
-				dockerComposeTimeout,
-				"--timestamps",
-				"--force-recreate",
-			}
-
-			output, err := utils.RunCommand(ctx, dockerComposeStart)
-			if err != nil {
-				ReportError(ctx, err, "Cannot start compose project %s", project.Name)
-				return err
-			}
-
-			ReportInfo(ctx, output, "Started compose project %s", project.Name)
-		}
 	}
+
+	return nil
+}
+
+// apply downloads the project's compose file and deploys the project when the file changed or the project needs to
+// be restarted.
+func (c Compose) apply(ctx context.Context, service *Service, runningProjects map[string]projectStatus) error {
+	created, err := c.getResources(ctx, service)
+	if err != nil {
+		ReportError(ctx, err, "Cannot get resources for compose project %s", c.Name)
+		return err
+	}
+
+	restart := false
+	if runningProject, ok := runningProjects[c.Name]; ok {
+		restart = c.needsRestart(runningProject) && !c.SkipRestart
+	} else {
+		// if project is not running, we should start it
+		restart = !c.SkipRestart
+	}
+
+	if restart && !created {
+		ReportWarning(ctx, nil, "One or more containers in exited state for project %s. Restart scheduled", c.Name)
+	}
+
+	if !created && !restart {
+		return nil
+	}
+
+	output, err := utils.RunCommand(ctx, c.upCommand(service))
+	if err != nil {
+		ReportError(ctx, err, "Cannot start compose project %s", c.Name)
+		return err
+	}
+
+	ReportInfo(ctx, output, "Started compose project %s", c.Name)
 
 	return nil
 }
@@ -322,13 +315,12 @@ func (d DockerComposeBundle) clean(
 			continue
 		}
 
-		// Skip projects not deployed by qbee
-		if !project.isDeployed(service) {
+		// skip projects not deployed by the agent
+		if !composeProjectDeployed(service, project.Name) {
 			continue
 		}
 
-		_, err := project.remove(ctx, service, project.Name)
-		if err != nil {
+		if err := removeComposeProject(ctx, service, project.Name); err != nil {
 			return fmt.Errorf("cannot stop compose project %s: %w", project.Name, err)
 		}
 	}
@@ -340,7 +332,8 @@ func (c Compose) needsRestart(project projectStatus) bool {
 	return strings.Contains(project.Status, "exited")
 }
 
-func (p projectStatus) remove(ctx context.Context, service *Service, projectName string) ([]byte, error) {
+// removeComposeProject removes the project's containers, images and volumes, and its directory.
+func removeComposeProject(ctx context.Context, service *Service, projectName string) error {
 	dockerComposeStop := []string{
 		"docker",
 		"compose",
@@ -355,22 +348,17 @@ func (p projectStatus) remove(ctx context.Context, service *Service, projectName
 		"all",
 	}
 
-	if output, err := utils.RunCommand(ctx, dockerComposeStop); err != nil {
-		return output, err
+	if _, err := utils.RunCommand(ctx, dockerComposeStop); err != nil {
+		return err
 	}
 
-	dockerComposeProjectDir := filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName)
-	if err := os.RemoveAll(dockerComposeProjectDir); err != nil {
-		return nil, err
-	}
-	return nil, nil
+	return os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName))
 }
 
-func (p projectStatus) isDeployed(service *Service) bool {
-	if _, err := os.Stat(filepath.Join(service.cacheDirectory, DockerComposeDirectory, p.Name)); err != nil {
-		return false
-	}
-	return true
+// composeProjectDeployed returns whether the project was deployed by the agent (i.e. it has a project directory).
+func composeProjectDeployed(service *Service, projectName string) bool {
+	_, err := os.Stat(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName))
+	return err == nil
 }
 
 func downloadStateFileCompare(
