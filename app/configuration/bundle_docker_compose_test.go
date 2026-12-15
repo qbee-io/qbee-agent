@@ -433,3 +433,44 @@ func Test_ComposeIndependentProjects(t *testing.T) {
 	assert.Equal(t, reports[1], "[ERR] Cannot get resources for compose project "+failing)
 	assert.Equal(t, reports[3], "[INFO] Started compose project "+working)
 }
+
+func Test_ComposeWithParameterizedProject(t *testing.T) {
+	r := runner.New(t)
+
+	const project = "project-param"
+	defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+	dockerComposeBundle := configuration.DockerComposeBundle{
+		Projects: []configuration.Compose{
+			{
+				Name: "$(project_name)",
+				File: "file:///docker-compose/$(compose_file)",
+			},
+		},
+	}
+	dockerComposeBundle.Enabled = true
+
+	config := configuration.CommittedConfig{
+		Bundles: []string{configuration.BundleParameters, configuration.BundleDockerCompose},
+		BundleData: configuration.BundleData{
+			Parameters: &configuration.ParametersBundle{
+				Metadata: configuration.Metadata{Enabled: true},
+				Parameters: []configuration.Parameter{
+					{Key: "project_name", Value: project},
+					{Key: "compose_file", Value: "compose-nobuild.yml"},
+				},
+			},
+			DockerCompose: &dockerComposeBundle,
+		},
+	}
+
+	reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+	expectedReports := []string{
+		"[INFO] Successfully downloaded file file:///docker-compose/compose-nobuild.yml to " + r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project + "/compose.yml",
+		"[INFO] Started compose project " + project,
+	}
+	assert.Equal(t, reports, expectedReports)
+
+	reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Empty(t, reports)
+}
