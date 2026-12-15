@@ -109,7 +109,7 @@ func WriteState(stateDir, stateID string, src any) error {
 		return fmt.Errorf("error encoding state %s: %w", stateID, err)
 	}
 
-	if err := os.MkdirAll(stateDir, directoryMode); err != nil {
+	if err := makeDirectory(stateDir); err != nil {
 		return fmt.Errorf("error creating state directory: %w", err)
 	}
 
@@ -192,7 +192,7 @@ func ListStates(stateDir, namespace string) ([]string, error) {
 }
 
 // openNamespace opens the directory of namespace in stateDir. If create is set, the directory is created if it
-// doesn't exist yet, and stateDir is synced, so that the new directory survives a power loss.
+// doesn't exist yet, and stateDir is synced, so that the directory survives a power loss.
 // Otherwise, an error wrapping fs.ErrNotExist is returned if it doesn't exist.
 func openNamespace(stateDir, namespace string, create bool) (*os.Root, error) {
 	root, err := os.OpenRoot(stateDir)
@@ -202,12 +202,14 @@ func openNamespace(stateDir, namespace string, create bool) (*os.Root, error) {
 	defer func() { _ = root.Close() }()
 
 	if create {
-		err = root.Mkdir(namespace, directoryMode)
-		if err == nil {
-			err = syncDirectory(root, ".")
-		}
-		if err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := root.Mkdir(namespace, directoryMode); err != nil && !errors.Is(err, fs.ErrExist) {
 			return nil, fmt.Errorf("error creating state namespace %s: %w", namespace, err)
+		}
+
+		// stateDir is synced also when the directory exists: it may have been created by a write that was
+		// interrupted before syncing, or by a concurrent write that hasn't synced yet
+		if err := syncDirectory(root, "."); err != nil {
+			return nil, fmt.Errorf("error syncing state directory: %w", err)
 		}
 	}
 
@@ -217,15 +219,4 @@ func openNamespace(stateDir, namespace string, create bool) (*os.Root, error) {
 	}
 
 	return nsRoot, nil
-}
-
-// syncDirectory flushes the entries of directory name in root to disk.
-func syncDirectory(root *os.Root, name string) error {
-	dir, err := root.Open(name)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-
-	return dir.Sync()
 }

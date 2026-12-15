@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -101,6 +102,9 @@ func writeFile(root *os.Root, name string, data []byte) error {
 // removeFile removes the file name from root, and syncs the directory, so that the file doesn't come back after
 // a power loss. Removing a file that doesn't exist isn't an error.
 //
+// The directory is synced also when the file doesn't exist: an earlier removal may have been interrupted by a crash
+// after removing the file, but before syncing the directory.
+//
 // The directory is locked like in writeFile, so that a removal can't interleave with a write of the same file.
 func removeFile(root *os.Root, name string) error {
 	dir, err := root.Open(".")
@@ -115,15 +119,12 @@ func removeFile(root *os.Root, name string) error {
 	}
 	defer unlock()
 
-	if err := root.Remove(name); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 
 	if err := dir.Sync(); err != nil {
-		return fmt.Errorf("file removed, but syncing the directory failed: %w", err)
+		return fmt.Errorf("syncing the directory failed: %w", err)
 	}
 
 	return nil
@@ -170,4 +171,63 @@ func lockDirectory(dir *os.File) (unlock func(), err error) {
 		time.Sleep(wait)
 		wait = min(2*wait, 100*time.Millisecond)
 	}
+}
+
+// makeDirectory creates the directory path and its missing parents, like os.MkdirAll, so that they survive a power
+// loss: the parent of each directory it creates is synced, and so is the parent of path, also when path exists, for
+// the same reasons as in openNamespace.
+func makeDirectory(path string) error {
+	if err := createDirectory(path); err != nil {
+		return err
+	}
+
+	return syncPath(filepath.Dir(path))
+}
+
+// createDirectory creates the directory path, and its missing parents with makeDirectory. The parent of path isn't
+// synced: makeDirectory does that.
+func createDirectory(path string) error {
+	err := os.Mkdir(path, directoryMode)
+	if parent := filepath.Dir(path); errors.Is(err, fs.ErrNotExist) && parent != path {
+		// a parent is missing: create it, and try again
+		if err = makeDirectory(parent); err == nil {
+			err = os.Mkdir(path, directoryMode)
+		}
+	}
+
+	if errors.Is(err, fs.ErrExist) {
+		// the directory may exist already, or there may be a file in its place
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			return statErr
+		}
+		if !info.IsDir() {
+			return &fs.PathError{Op: "mkdir", Path: path, Err: unix.ENOTDIR}
+		}
+		return nil
+	}
+
+	return err
+}
+
+// syncPath flushes the entries of the directory at path to disk.
+func syncPath(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
+	return dir.Sync()
+}
+
+// syncDirectory flushes the entries of directory name in root to disk.
+func syncDirectory(root *os.Root, name string) error {
+	dir, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
+	return dir.Sync()
 }

@@ -78,14 +78,25 @@ func Test_WriteState(t *testing.T) {
 		assert.NoError(t, WriteState(stateDir, "test/state", testState{}))
 
 		for path, mode := range map[string]os.FileMode{
-			stateDir:                                   fs.ModeDir | 0700,
-			filepath.Join(stateDir, "test"):            fs.ModeDir | 0700,
+			stateDir:                        fs.ModeDir | 0700,
+			filepath.Join(stateDir, "test"): fs.ModeDir | 0700,
 			filepath.Join(stateDir, "test/state.json"): 0600,
 		} {
 			info, err := os.Lstat(path)
 			assert.NoError(t, err)
 			assert.Equal(t, info.Mode(), mode)
 		}
+	})
+
+	t.Run("fails when a file is in the place of the state directory", func(t *testing.T) {
+		base := t.TempDir()
+		assert.NoError(t, os.WriteFile(filepath.Join(base, "file"), []byte("data"), 0600))
+
+		for _, stateDir := range []string{filepath.Join(base, "file"), filepath.Join(base, "file", "state")} {
+			assert.True(t, WriteState(stateDir, "test/state", testState{}) != nil)
+		}
+
+		assertContents(t, filepath.Join(base, "file"), "data")
 	})
 
 	t.Run("fails on values that can't be encoded", func(t *testing.T) {
