@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -140,28 +141,47 @@ func WriteFileAtomicRoot(root *os.Root, name string, data []byte, perm os.FileMo
 	return nil
 }
 
-// lockDirectory waits until this process holds the lock on dir, and returns a function that releases it.
+// lockTimeout is how long lockDirectory waits for another write in the same directory. A variable, so that tests
+// can shorten it.
+var lockTimeout = 30 * time.Second
+
+// errLockTimeout is returned when the directory stays locked for longer than lockTimeout.
+var errLockTimeout = errors.New("timed out waiting for the directory lock")
+
+// lockDirectory locks dir for this process, and returns a function that releases the lock.
 //
 // It uses flock(2). The lock only excludes other callers of lockDirectory: it doesn't prevent other access to the
 // directory. Separately opened descriptors of the same directory exclude each other, also within one process. The
 // kernel releases the lock when the process exits, so a crash can't leave it behind.
+//
+// Hold the lock only for the write itself, and never call anything that may take it again (e.g. another write to
+// the same directory) while holding it. Instead of blocking forever on such a mistake, waiting fails after
+// lockTimeout.
 func lockDirectory(dir *os.File) (unlock func(), err error) {
 	fd := int(dir.Fd())
+	deadline := time.Now().Add(lockTimeout)
+	wait := time.Millisecond
 
 	for {
-		err = unix.Flock(fd, unix.LOCK_EX)
-
-		// a signal arriving while waiting for the lock interrupts the wait (EINTR), so wait again
-		if !errors.Is(err, unix.EINTR) {
-			break
+		// with LOCK_NB, flock returns EWOULDBLOCK instead of waiting while another write holds the lock
+		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return func() { _ = unix.Flock(fd, unix.LOCK_UN) }, nil
 		}
-	}
 
-	if err != nil {
-		return nil, err
-	}
+		// stop on a real error; retry while the lock is held, or when a signal interrupted the call (EINTR)
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+			return nil, err
+		}
 
-	return func() { _ = unix.Flock(fd, unix.LOCK_UN) }, nil
+		if time.Now().After(deadline) {
+			return nil, errLockTimeout
+		}
+
+		// writes hold the lock for milliseconds, so retry quickly at first, backing off to at most 100ms
+		time.Sleep(wait)
+		wait = min(2*wait, 100*time.Millisecond)
+	}
 }
 
 // WriteFileSync writes data to a file named by filename and syncs to disk.
