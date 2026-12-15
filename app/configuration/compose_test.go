@@ -17,12 +17,11 @@
 package configuration
 
 import (
-	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 
 	"go.qbee.io/agent/app/utils/assert"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 func Test_parseComposeContainers(t *testing.T) {
@@ -161,39 +160,35 @@ func Test_newComposeDeployedState(t *testing.T) {
 }
 
 func Test_Compose_deployedState(t *testing.T) {
-	service := &Service{cacheDirectory: t.TempDir()}
+	service := &Service{cacheDirectory: t.TempDir(), stateDirectory: t.TempDir()}
 	c := Compose{Name: "p"}
 
 	// no state recorded
-	state, err := c.loadDeployedState(service)
+	recorded, err := c.loadDeployedState(service)
 	assert.NoError(t, err)
-	assert.True(t, state == nil)
+	assert.True(t, recorded == nil)
 
 	deployed := newComposeDeployedState("sum", []composeContainer{{Name: "p-web-1", Service: "web", ConfigHash: "hash"}})
 	assert.NoError(t, c.saveDeployedState(service, deployed))
 
-	state, err = c.loadDeployedState(service)
+	recorded, err = c.loadDeployedState(service)
 	assert.NoError(t, err)
-	assert.Equal(t, state, deployed)
+	assert.Equal(t, recorded, deployed)
 
-	info, err := os.Stat(filepath.Join(service.cacheDirectory, DockerComposeDirectory, "p", composeStateFile))
+	// a state which can't be decoded is loaded as an empty state, so that the project is re-applied
+	assert.NoError(t, state.WriteState(service.stateDirectory, deployedStateID("p"), "garbage"))
+
+	recorded, err = c.loadDeployedState(service)
 	assert.NoError(t, err)
-	assert.Equal(t, info.Mode().Perm(), os.FileMode(0600))
-
-	// a state which can't be parsed is loaded as an empty state, so that the project is re-applied
-	assert.NoError(t, writeFileAnchored(c.deployedStatePath(service), []byte("garbage"), 0700, 0600))
-
-	state, err = c.loadDeployedState(service)
-	assert.NoError(t, err)
-	assert.Equal(t, state, &composeDeployedState{})
+	assert.Equal(t, recorded, &composeDeployedState{})
 }
 
 func Test_Compose_compareWithRecordedState(t *testing.T) {
 	const checksum = "sum"
 
-	container := func(name, svc, file, state string) composeContainer {
+	container := func(name, svc, file, containerState string) composeContainer {
 		return composeContainer{
-			Name: name, Service: svc, ConfigHash: "hash-" + svc, ConfigFiles: file, State: state,
+			Name: name, Service: svc, ConfigHash: "hash-" + svc, ConfigFiles: file, State: containerState,
 		}
 	}
 
@@ -215,7 +210,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			expected:    []string{},
 		},
 		{
-			name: "deployed from the compose file (earlier agent or removed state file)",
+			name: "deployed from the compose file (earlier agent or removed state)",
 			containers: []func(string) composeContainer{
 				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
 				func(dir string) composeContainer {
@@ -256,7 +251,7 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			service := &Service{cacheDirectory: t.TempDir()}
+			service := &Service{cacheDirectory: t.TempDir(), stateDirectory: t.TempDir()}
 			c := Compose{Name: "p", SkipRestart: tt.skipRestart}
 
 			containers := make([]composeContainer, 0, len(tt.containers))
@@ -268,13 +263,13 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, drift, tt.expected)
 
-			state, err := c.loadDeployedState(service)
+			recorded, err := c.loadDeployedState(service)
 			assert.NoError(t, err)
 
 			if tt.adopted {
-				assert.Equal(t, state, newComposeDeployedState(checksum, containers))
+				assert.Equal(t, recorded, newComposeDeployedState(checksum, containers))
 			} else {
-				assert.True(t, state == nil)
+				assert.True(t, recorded == nil)
 			}
 		})
 	}

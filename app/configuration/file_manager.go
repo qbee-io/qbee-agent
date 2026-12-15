@@ -56,6 +56,9 @@ const PodmanContainerDirectory = "podman_containers"
 // DockerComposeDirectory is where the agent will download docker-compose related files.
 const DockerComposeDirectory = "docker_compose"
 
+// StateDirectory is where the agent records its own state (see package state), relative to its app directory.
+const StateDirectory = "state"
+
 // FileMetadata is the metadata of a file.
 type FileMetadata struct {
 	MD5          string            `json:"md5"`
@@ -711,26 +714,6 @@ func syncRootDirectory(root *os.Root) error {
 	defer func() { _ = dir.Close() }()
 
 	return dir.Sync()
-}
-
-// writeFileAtomic replaces the file at path with data, so that the file has either its previous or its new contents,
-// also after a crash or a power loss (see utils.WriteFileAtomicRoot). Used for agent-managed state files whose
-// directory may not exist yet.
-//
-// Like writeFileAnchored, the directory is opened via makeDirectoriesAnchored and the write goes through that
-// os.Root, so a directory component can't be swapped for a symlink to redirect the write (CWE-59, CWE-367).
-func writeFileAtomic(path string, data []byte, dirPermission, filePermission os.FileMode) error {
-	root, err := makeDirectoriesAnchored(filepath.Dir(path), dirPermission, os.Geteuid(), os.Getegid())
-	if err != nil {
-		return fmt.Errorf("error opening directory for %s: %w", path, err)
-	}
-	defer func() { _ = root.Close() }()
-
-	if err := utils.WriteFileAtomicRoot(root, filepath.Base(path), data, filePermission); err != nil {
-		return fmt.Errorf("error writing file %s: %w", path, err)
-	}
-
-	return nil
 }
 
 // isFileReady returns true if provided file exists and has expected contents.

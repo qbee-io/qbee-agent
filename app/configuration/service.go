@@ -32,7 +32,6 @@ import (
 	"go.qbee.io/agent/app/api"
 	"go.qbee.io/agent/app/log"
 	"go.qbee.io/agent/app/metrics"
-	"go.qbee.io/agent/app/utils"
 	"go.qbee.io/agent/app/utils/files"
 )
 
@@ -64,6 +63,9 @@ type Service struct {
 
 	// userCacheDirectory is a directory where the agent stores its non-root user cache data
 	userCacheDirectory string
+
+	// stateDirectory is a directory where the agent records its own state (see package state)
+	stateDirectory string
 
 	// commitMutex guards currentCommitID and configChangeTime, which are written by configuration execution
 	// and read during check-in.
@@ -124,6 +126,7 @@ func New(apiClient *api.Client, appDirectory, cacheDirectory string) *Service {
 		api:            apiClient,
 		appDirectory:   appDirectory,
 		cacheDirectory: cacheDirectory,
+		stateDirectory: filepath.Join(appDirectory, StateDirectory),
 		runInterval:    defaultAgentInterval,
 
 		// this will notify the main agent loop about changes to the agent run interval
@@ -703,14 +706,22 @@ const (
 func (srv *Service) persistConfig(cfg *CommittedConfig) {
 	filename := filepath.Join(srv.appDirectory, configCacheFileName)
 
-	data, err := json.Marshal(cfg)
+	fp, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, configCacheFileMode)
 	if err != nil {
+		log.Errorf("failed to open config cache file: %v", err)
+		return
+	}
+	defer func() { _ = fp.Close() }()
+
+	if err = json.NewEncoder(fp).Encode(cfg); err != nil {
 		log.Errorf("failed to marshal config: %v", err)
 		return
 	}
 
-	if err = utils.WriteFileAtomic(filename, data, configCacheFileMode); err != nil {
-		log.Errorf("failed to write config cache file: %v", err)
+	// sync disk writes to avoid data loss
+	if err = fp.Sync(); err != nil {
+		log.Errorf("failed to sync config file: %v", err)
+		return
 	}
 }
 

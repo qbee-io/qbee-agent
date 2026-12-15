@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"go.qbee.io/agent/app/utils"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 // Example payload:
@@ -370,7 +371,7 @@ func (d DockerComposeBundle) clean(ctx context.Context, service *Service, config
 }
 
 // removeComposeProject removes the project's containers and images, its volumes unless keepVolumes is set,
-// and its directory.
+// its directory and its deployed state.
 func removeComposeProject(ctx context.Context, service *Service, projectName string, keepVolumes bool) error {
 	dockerComposeStop := []string{
 		"docker",
@@ -393,7 +394,11 @@ func removeComposeProject(ctx context.Context, service *Service, projectName str
 		return err
 	}
 
-	return os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName))
+	if err := os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName)); err != nil {
+		return err
+	}
+
+	return state.DeleteState(service.stateDirectory, deployedStateID(projectName))
 }
 
 // composeProjectDeployed returns whether the project was deployed by the agent (i.e. it has a project directory).
@@ -444,7 +449,7 @@ func downloadStateFileCompare(
 			return false, err
 		}
 
-		if err := writeFileAtomic(stateFilePath, stateBytes, 0700, 0600); err != nil {
+		if err := writeFileAnchored(stateFilePath, stateBytes, 0700, 0600); err != nil {
 			return false, err
 		}
 	}
