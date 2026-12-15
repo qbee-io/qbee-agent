@@ -408,6 +408,32 @@ func useComposeVersion(t *testing.T, r *runner.Runner, version string) {
 	assert.Equal(t, strings.TrimSpace(string(r.MustExec("docker", "compose", "version", "--short"))), version)
 }
 
+// Test_ComposeIndependentProjects verifies that a failing project doesn't prevent other projects from being deployed.
+func Test_ComposeIndependentProjects(t *testing.T) {
+	r := runner.New(t)
+
+	const failing, working = "project-failing", "project-working"
+	defer r.MustExec("docker", "compose", "-p", working, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+	dockerComposeBundle := configuration.DockerComposeBundle{
+		Projects: []configuration.Compose{
+			{Name: failing, File: "file:///docker-compose/missing.yml"},
+			{Name: working, File: "file:///docker-compose/compose-nobuild.yml"},
+		},
+	}
+	dockerComposeBundle.Enabled = true
+
+	config := configuration.CommittedConfig{
+		Bundles:    []string{configuration.BundleDockerCompose},
+		BundleData: configuration.BundleData{DockerCompose: &dockerComposeBundle},
+	}
+
+	reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+	assert.Length(t, reports, 4)
+	assert.Equal(t, reports[1], "[ERR] Cannot get resources for compose project "+failing)
+	assert.Equal(t, reports[3], "[INFO] Started compose project "+working)
+}
+
 func Test_ComposeWithParameterizedProject(t *testing.T) {
 	r := runner.New(t)
 
