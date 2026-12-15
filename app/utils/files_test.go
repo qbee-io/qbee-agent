@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.qbee.io/agent/app/utils/assert"
 )
@@ -177,5 +178,62 @@ func Test_WriteFileAtomic(t *testing.T) {
 		assertContents(t, path, "data")
 		assertContents(t, victim, "victim-content")
 		assertNoLockFile(t, path)
+	})
+}
+
+func Test_lockDirectory(t *testing.T) {
+	// holdLock locks dir like a concurrent write would, and returns the function releasing it
+	holdLock := func(t *testing.T, dir string) func() {
+		t.Helper()
+		d, err := os.Open(dir)
+		assert.NoError(t, err)
+		unlock, err := lockDirectory(d)
+		assert.NoError(t, err)
+		return func() {
+			unlock()
+			_ = d.Close()
+		}
+	}
+
+	t.Run("waits for the lock to be released", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "state.json")
+
+		release := holdLock(t, dir)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			release()
+		}()
+
+		start := time.Now()
+		assert.NoError(t, WriteFileAtomic(path, []byte("data"), 0600))
+		assert.True(t, time.Since(start) >= 50*time.Millisecond)
+
+		got, err := os.ReadFile(path)
+		assert.NoError(t, err)
+		assert.Equal(t, string(got), "data")
+	})
+
+	t.Run("times out while the lock is held", func(t *testing.T) {
+		timeout := lockTimeout
+		lockTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { lockTimeout = timeout })
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "state.json")
+		assert.NoError(t, os.WriteFile(path, []byte("old"), 0600))
+
+		release := holdLock(t, dir)
+		defer release()
+
+		err := WriteFileAtomic(path, []byte("new"), 0600)
+		assert.True(t, errors.Is(err, errLockTimeout))
+
+		got, err := os.ReadFile(path)
+		assert.NoError(t, err)
+		assert.Equal(t, string(got), "old")
+
+		_, err = os.Lstat(path + ".lock")
+		assert.True(t, errors.Is(err, fs.ErrNotExist))
 	})
 }
