@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"go.qbee.io/agent/app/utils"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 // Example payload:
@@ -355,7 +356,7 @@ func (d DockerComposeBundle) clean(ctx context.Context, service *Service, config
 	return nil
 }
 
-// removeComposeProject removes the project's containers, images and volumes, and its directory.
+// removeComposeProject removes the project's containers, images and volumes, its directory and its deployed state.
 func removeComposeProject(ctx context.Context, service *Service, projectName string) error {
 	dockerComposeStop := []string{
 		"docker",
@@ -375,7 +376,11 @@ func removeComposeProject(ctx context.Context, service *Service, projectName str
 		return err
 	}
 
-	return os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName))
+	if err := os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName)); err != nil {
+		return err
+	}
+
+	return state.DeleteState(service.stateDirectory, deployedStateID(projectName))
 }
 
 // composeProjectDeployed returns whether the project was deployed by the agent (i.e. it has a project directory).

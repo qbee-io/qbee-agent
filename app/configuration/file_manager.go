@@ -56,6 +56,9 @@ const PodmanContainerDirectory = "podman_containers"
 // DockerComposeDirectory is where the agent will download docker-compose related files.
 const DockerComposeDirectory = "docker_compose"
 
+// StateDirectory is where the agent records its own state (see package state), relative to its app directory.
+const StateDirectory = "state"
+
 // FileMetadata is the metadata of a file.
 type FileMetadata struct {
 	MD5          string            `json:"md5"`
