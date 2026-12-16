@@ -100,7 +100,8 @@ func writeFile(root *os.Root, name string, data []byte) error {
 }
 
 // removeFile removes the file name from root, and syncs the directory, so that the file doesn't come back after
-// a power loss. Removing a file that doesn't exist isn't an error.
+// a power loss. Removing a file that doesn't exist isn't an error. A lock file left by an interrupted write of the
+// file (see writeFile) is removed as well, as no later write of the file would remove it.
 //
 // The directory is synced also when the file doesn't exist: an earlier removal may have been interrupted by a crash
 // after removing the file, but before syncing the directory.
@@ -119,8 +120,10 @@ func removeFile(root *os.Root, name string) error {
 	}
 	defer unlock()
 
-	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	for _, fileName := range []string{name, name + lockSuffix} {
+		if err := root.Remove(fileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
 
 	if err := dir.Sync(); err != nil {
