@@ -120,7 +120,8 @@ func removeFile(root *os.Root, name string) error {
 	}
 	defer unlock()
 
-	for _, fileName := range []string{name, name + lockSuffix} {
+	// the lock file first, so that failing to remove it leaves the state intact
+	for _, fileName := range []string{name + lockSuffix, name} {
 		if err := root.Remove(fileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
