@@ -214,6 +214,29 @@ func Test_DeleteState(t *testing.T) {
 		assert.NoError(t, ReadState(stateDir, "test/other", &got))
 	})
 
+	t.Run("removes a lock file left by an interrupted write", func(t *testing.T) {
+		stateDir := t.TempDir()
+		assert.NoError(t, WriteState(stateDir, "test/state", testState{}))
+		assert.NoError(t, WriteState(stateDir, "test/other", testState{}))
+		for _, name := range []string{"state.json.lock", "orphan.json.lock", "other.json.lock"} {
+			assert.NoError(t, os.WriteFile(filepath.Join(stateDir, "test", name), []byte("partial"), 0600))
+		}
+
+		// also when the state itself doesn't exist (e.g. the interrupted write was its first)
+		assert.NoError(t, DeleteState(stateDir, "test/state"))
+		assert.NoError(t, DeleteState(stateDir, "test/orphan"))
+
+		assertNotExist(t, filepath.Join(stateDir, "test", "state.json"))
+		assertNotExist(t, filepath.Join(stateDir, "test", "state.json.lock"))
+		assertNotExist(t, filepath.Join(stateDir, "test", "orphan.json.lock"))
+
+		// the lock files of other states are left alone
+		_, err := os.Stat(filepath.Join(stateDir, "test", "other.json.lock"))
+		assert.NoError(t, err)
+		var got testState
+		assert.NoError(t, ReadState(stateDir, "test/other", &got))
+	})
+
 	t.Run("ignores states that don't exist", func(t *testing.T) {
 		stateDir := t.TempDir()
 		assert.NoError(t, WriteState(stateDir, "test/other", testState{}))
