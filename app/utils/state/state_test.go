@@ -254,7 +254,7 @@ func Test_invalidStateIDs(t *testing.T) {
 	stateDir := t.TempDir()
 	invalidIDs := []string{
 		"", "test", "/test", "test/", "test/a/b", "../state", "test/..", "test/.", "./state", "test/state.json",
-		"test/state.lock", "test/a b", "test/" + strings.Repeat("a", 129), "/etc/passwd",
+		"test/state.lock", "test/a b", "/etc/passwd", "test/" + strings.Repeat("a", 246), strings.Repeat("a", 246) + "/test",
 	}
 
 	for _, stateID := range invalidIDs {
@@ -273,8 +273,20 @@ func Test_invalidStateIDs(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Length(t, entries, 0)
 
-	// the longest valid ID
-	assert.NoError(t, WriteState(stateDir, strings.Repeat("a", 128)+"/"+strings.Repeat("b", 128), testState{}))
+	// the longest valid ID, whose lock file name is 255 bytes long
+	namespace, name := strings.Repeat("a", 245), strings.Repeat("b", 245)
+	longestID := namespace + "/" + name
+	assert.NoError(t, WriteState(stateDir, longestID, testState{Value: "longest"}))
+
+	var got testState
+	assert.NoError(t, ReadState(stateDir, longestID, &got))
+	assert.Equal(t, got, testState{Value: "longest"})
+
+	ids, err := ListStates(stateDir, namespace)
+	assert.NoError(t, err)
+	assert.Equal(t, ids, []string{longestID})
+
+	assert.NoError(t, DeleteState(stateDir, longestID))
 }
 
 func Test_lockDirectory(t *testing.T) {
