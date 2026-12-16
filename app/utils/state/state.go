@@ -19,7 +19,8 @@
 //
 // A state is a value identified by a state ID, "<namespace>/<name>", where namespace groups the states of one
 // feature (e.g. "docker_compose") and name identifies a state within it (e.g. a project name). Both parts consist
-// of 1 to 128 ASCII letters, digits, '_' and '-', so an ID can't point outside the state directory.
+// of 1 to 245 ASCII letters, digits, '_' and '-', so an ID can't point outside the state directory. 245 is the
+// longest name whose files fit the 255-byte file name limit of common file systems.
 //
 // States are stored JSON-encoded in the state directory, which only the agent may use. How they are stored is an
 // implementation detail: callers only use the functions of this package.
@@ -55,8 +56,9 @@ const (
 	lockSuffix = ".lock"
 )
 
-// idPartPattern matches the namespace and the name of a state ID.
-var idPartPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+// idPartPattern matches the namespace and the name of a state ID. Their length is limited to 245, the 255-byte file
+// name limit of common file systems minus the longest suffix, fileSuffix+lockSuffix.
+var idPartPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,245}$`)
 
 // parseID splits stateID into its namespace and name.
 func parseID(stateID string) (namespace, name string, err error) {
