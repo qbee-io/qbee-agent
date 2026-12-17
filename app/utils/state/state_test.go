@@ -84,7 +84,8 @@ func Test_WriteState(t *testing.T) {
 		} {
 			info, err := os.Lstat(path)
 			assert.NoError(t, err)
-			assert.Equal(t, info.Mode(), mode)
+			// special bits are ignored, as a directory can inherit setgid from its parent (e.g. in TMPDIR)
+			assert.Equal(t, info.Mode()&(fs.ModeType|fs.ModePerm), mode)
 		}
 	})
 
