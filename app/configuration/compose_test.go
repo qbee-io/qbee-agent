@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"go.qbee.io/agent/app/utils/assert"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 func Test_parseComposeContainers(t *testing.T) {
@@ -136,6 +137,316 @@ func Test_resolvedChecksum(t *testing.T) {
 	assert.NotEqual(t, resolvedChecksum(yaml), a)
 }
 
+func Test_newComposeDeployedState(t *testing.T) {
+	containers := []composeContainer{
+		{Name: "p-web-1", Service: "web", ConfigHash: "hash-web"},
+		{Name: "p-web-2", Service: "web", ConfigHash: "hash-web"},
+		{Name: "p-redis-2", Service: "redis", ConfigHash: "hash-redis-b"},
+		{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis-a"},
+	}
+
+	assert.Equal(t, newComposeDeployedState("sum", containers), &composeDeployedState{
+		ResolvedChecksum: "sum",
+		Services: map[string]composeDeployedService{
+			"web":   {ConfigHashes: []string{"hash-web"}, Containers: 2},
+			"redis": {ConfigHashes: []string{"hash-redis-a", "hash-redis-b"}, Containers: 2},
+		},
+	})
+
+	assert.Equal(t, newComposeDeployedState("sum", nil), &composeDeployedState{
+		ResolvedChecksum: "sum",
+		Services:         map[string]composeDeployedService{},
+	})
+}
+
+func Test_Compose_deployedState(t *testing.T) {
+	service := &Service{cacheDirectory: t.TempDir(), stateDirectory: t.TempDir()}
+	c := Compose{Name: "p"}
+
+	// no state recorded
+	recorded, err := c.loadDeployedState(service)
+	assert.NoError(t, err)
+	assert.True(t, recorded == nil)
+
+	deployed := newComposeDeployedState("sum", []composeContainer{{Name: "p-web-1", Service: "web", ConfigHash: "hash"}})
+	assert.NoError(t, c.saveDeployedState(service, deployed))
+
+	recorded, err = c.loadDeployedState(service)
+	assert.NoError(t, err)
+	assert.Equal(t, recorded, deployed)
+
+	// a state which can't be decoded is loaded as an empty state, so that the project is re-applied
+	assert.NoError(t, state.WriteState(service.stateDirectory, deployedStateID("p"), "garbage"))
+
+	recorded, err = c.loadDeployedState(service)
+	assert.NoError(t, err)
+	assert.Equal(t, recorded, &composeDeployedState{})
+}
+
+func Test_Compose_compareWithRecordedState(t *testing.T) {
+	const checksum = "sum"
+
+	container := func(name, svc, file, containerState string) composeContainer {
+		return composeContainer{
+			Name: name, Service: svc, ConfigHash: "hash-" + svc, ConfigFiles: file, State: containerState,
+		}
+	}
+
+	tests := []struct {
+		name        string
+		skipRestart bool
+		// containers are deployed from the downloaded or another compose file (see file below)
+		containers []func(projectDir string) composeContainer
+		expected   []string
+		adopted    bool
+	}{
+		{
+			name:     "not deployed",
+			expected: []string{"project is not deployed"},
+		},
+		{
+			name:        "not deployed with skip restart",
+			skipRestart: true,
+			expected:    []string{},
+		},
+		{
+			name: "deployed from the compose file (earlier agent or removed state)",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
+				func(dir string) composeContainer {
+					return container("p-redis-1", "redis", dir+"/compose.yml", "running")
+				},
+			},
+			expected: []string{},
+			adopted:  true,
+		},
+		{
+			name: "deployed from the compose file with a stopped container",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "exited") },
+			},
+			expected: []string{"container p-web-1 is not running (exited with code 0)"},
+			adopted:  true,
+		},
+		{
+			name: "deployed from another compose file",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer {
+					return container("p-web-1", "web", "/elsewhere/compose.yml", "running")
+				},
+			},
+			expected: []string{"no deployed state is recorded for the project"},
+		},
+		{
+			name: "partially deployed from another compose file",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
+				func(dir string) composeContainer {
+					return container("p-redis-1", "redis", "/elsewhere/compose.yml", "running")
+				},
+			},
+			expected: []string{"no deployed state is recorded for the project"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := &Service{cacheDirectory: t.TempDir(), stateDirectory: t.TempDir()}
+			c := Compose{Name: "p", SkipRestart: tt.skipRestart}
+
+			containers := make([]composeContainer, 0, len(tt.containers))
+			for _, newContainer := range tt.containers {
+				containers = append(containers, newContainer(c.getProjectDirectory(service)))
+			}
+
+			drift, err := c.compareWithRecordedState(service, checksum, containers)
+			assert.NoError(t, err)
+			assert.Equal(t, drift, tt.expected)
+
+			recorded, err := c.loadDeployedState(service)
+			assert.NoError(t, err)
+
+			if tt.adopted {
+				assert.Equal(t, recorded, newComposeDeployedState(checksum, containers))
+			} else {
+				assert.True(t, recorded == nil)
+			}
+		})
+	}
+}
+
+func Test_Compose_compareState(t *testing.T) {
+	running := func(name, svc, hash string) composeContainer {
+		return composeContainer{Name: name, Service: svc, ConfigHash: hash, State: "running"}
+	}
+
+	deployedState := func(checksum string, webContainers int) *composeDeployedState {
+		return &composeDeployedState{
+			ResolvedChecksum: checksum,
+			Services: map[string]composeDeployedService{
+				"web":   {ConfigHashes: []string{"hash-web"}, Containers: webContainers},
+				"redis": {ConfigHashes: []string{"hash-redis"}, Containers: 1},
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		skipRestart bool
+		deployed    *composeDeployedState
+		containers  []composeContainer
+		expected    []string
+	}{
+		{
+			name:     "in sync",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				running("p-redis-1", "redis", "hash-redis"),
+			},
+			expected: []string{},
+		},
+		{
+			name:     "scaled service in sync",
+			deployed: deployedState("sum", 2),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				running("p-web-2", "web", "hash-web"),
+				running("p-redis-1", "redis", "hash-redis"),
+			},
+			expected: []string{},
+		},
+		{
+			name:     "changed configuration",
+			deployed: deployedState("old-sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				running("p-redis-1", "redis", "hash-redis"),
+			},
+			expected: []string{"compose configuration changed since the project was deployed"},
+		},
+		{
+			name:     "incomplete deployment",
+			deployed: &composeDeployedState{},
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+			},
+			expected: []string{"the last deployment of the project didn't complete"},
+		},
+		{
+			name:     "container recreated with a different configuration",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "other-hash"),
+				running("p-redis-1", "redis", "hash-redis"),
+			},
+			expected: []string{"container p-web-1 of service web has a different configuration than deployed"},
+		},
+		{
+			name:     "containers without labels",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				{Name: "p-web-1", Service: "web", State: "running"},
+				running("p-redis-1", "redis", "hash-redis"),
+			},
+			expected: []string{"container p-web-1 of service web has a different configuration than deployed"},
+		},
+		{
+			name:     "missing container",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+			},
+			expected: []string{"service redis has 0 of 1 containers"},
+		},
+		{
+			name:     "missing replica",
+			deployed: deployedState("sum", 2),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				running("p-redis-1", "redis", "hash-redis"),
+			},
+			expected: []string{"service web has 1 of 2 containers"},
+		},
+		{
+			name:     "too many containers",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				running("p-web-2", "web", "hash-web"),
+				running("p-redis-1", "redis", "hash-redis"),
+			},
+			expected: []string{"service web has 2 of 1 containers"},
+		},
+		{
+			name:     "orphan container",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				running("p-redis-1", "redis", "hash-redis"),
+				running("p-old-1", "old", "hash-old"),
+			},
+			expected: []string{"container p-old-1 belongs to service old, which was not deployed"},
+		},
+		{
+			name:     "stopped container",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "exited", ExitCode: 137},
+			},
+			expected: []string{"container p-redis-1 is not running (exited with code 137)"},
+		},
+		{
+			name:     "paused container",
+			deployed: deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "paused"},
+			},
+			expected: []string{},
+		},
+		{
+			name:        "stopped container with skip restart",
+			skipRestart: true,
+			deployed:    deployedState("sum", 1),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+				{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis", State: "exited", ExitCode: 137},
+			},
+			expected: []string{},
+		},
+		{
+			name:        "skip restart ignores missing containers",
+			skipRestart: true,
+			deployed:    deployedState("sum", 2),
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+			},
+			expected: []string{},
+		},
+		{
+			name:        "skip restart still detects configuration drift",
+			skipRestart: true,
+			deployed:    deployedState("old-sum", 1),
+			containers: []composeContainer{
+				{Name: "p-web-1", Service: "web", ConfigHash: "other-hash", State: "exited"},
+			},
+			expected: []string{
+				"compose configuration changed since the project was deployed",
+				"container p-web-1 of service web has a different configuration than deployed",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Compose{Name: "p", SkipRestart: tt.skipRestart}
+			assert.Equal(t, c.compareState("sum", tt.deployed, tt.containers), tt.expected)
+		})
+	}
+}
+
 func Test_Compose_upCommand(t *testing.T) {
 	service := &Service{cacheDirectory: "/cache"}
 
@@ -148,6 +459,6 @@ func Test_Compose_upCommand(t *testing.T) {
 		"--project-directory", "/cache/" + DockerComposeDirectory + "/p/context",
 		"--file", "/cache/" + DockerComposeDirectory + "/p/compose.yml",
 	})
-	assert.Equal(t, cmd[8], "up")
+	assert.True(t, slices.Contains(cmd, "up"))
 	assert.True(t, slices.Contains(cmd, "--force-recreate"))
 }

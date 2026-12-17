@@ -9,10 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.qbee.io/agent/app/utils"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 // Compose controls docker compose projects running in the system.
@@ -31,7 +35,9 @@ type Compose struct {
 	// PreCondition is a shell command that needs to be true before starting the container.
 	PreCondition string `json:"pre_condition,omitempty"`
 
-	// SkipRestart skips the restart of the container.
+	// SkipRestart skips the restart of containers which are not running (e.g. exited or created)
+	// and the re-creation of missing containers.
+	// Configuration drift (changed or orphaned containers) is still corrected.
 	SkipRestart bool `json:"skip_restart,omitempty"`
 
 	// Parameters are the parameters that can be used in the compose file.
@@ -74,6 +80,31 @@ func (c Compose) upCommand(service *Service) []string {
 	)
 }
 
+// Detecting drift
+//
+// After deploying a project, the agent records the state docker compose deployed it in (composeDeployedState, see
+// package state):
+// the checksum of the resolved configuration it was deployed with, and the containers of each service with their
+// config hash labels (com.docker.compose.config-hash). On later runs, the project is re-applied when:
+//   - the resolved configuration changed, e.g. a changed env_file or variable (see resolve)
+//   - a container has a different config hash label, i.e. it was recreated with a different configuration
+//     outside the agent
+//   - a container belongs to a service that wasn't deployed (orphan)
+//   - a service has a different number of containers, e.g. a container was removed (not with skip_restart)
+//   - a container is not running (not with skip_restart)
+//
+// The config hash labels are compared with the labels docker compose set when deploying the project, rather than
+// with `docker compose config --hash`, as that hash can't be reproduced reliably: it ignores env_file on docker
+// compose v2.22.0 - v5.4.x (docker/compose#14001), and docker compose changes the configuration of many services
+// before calculating the label (e.g. references to other services, image volumes, providers, models). Comparing
+// the labels with themselves only relies on a container's labels not changing while the container exists.
+//
+// Projects without a recorded state are handled by compareWithRecordedState: containers deployed from the downloaded
+// compose file (e.g. by earlier versions of the agent) are adopted, other projects are applied.
+//
+// Containers started with `docker compose run` (one-off containers) are not part of the deployed project, and are
+// ignored (see listContainers).
+
 // resolve returns the checksum of the resolved configuration of the downloaded compose file.
 //
 // The resolved configuration is the output of `docker compose config`, which has variables interpolated and env_file
@@ -84,7 +115,7 @@ func (c Compose) upCommand(service *Service) []string {
 //
 // The output of docker compose is not included in errors: it can contain values from env_file (e.g. a value with an
 // unterminated quote is repeated in the error), which may be secrets.
-func (c Compose) resolve(ctx context.Context, service *Service) (string, error) { //nolint:unused // used by drift detection (#209)
+func (c Compose) resolve(ctx context.Context, service *Service) (string, error) {
 	cmd := append(c.baseCommand(service, composeFile), "config", "--format", "json")
 
 	output, err := utils.NewCommand(ctx, cmd).Output()
@@ -139,6 +170,104 @@ func canonicalJSON(data []byte) ([]byte, error) {
 	}
 
 	return bytes.TrimSuffix(canonical.Bytes(), []byte("\n")), nil
+}
+
+// composeDeployedState is the state of a compose project after it was deployed by the agent.
+type composeDeployedState struct {
+	// ResolvedChecksum is the checksum of the resolved configuration the project was deployed with (see resolve).
+	// It's empty while a deployment is in progress, so that a failed deployment is retried.
+	ResolvedChecksum string `json:"resolved_checksum"`
+
+	// Services contains the deployed containers of each service. Services without containers are not included.
+	Services map[string]composeDeployedService `json:"services"`
+}
+
+// composeDeployedService contains the deployed containers of a compose service.
+type composeDeployedService struct {
+	// ConfigHashes contains the distinct config hash labels of the containers (usually one).
+	ConfigHashes []string `json:"config_hashes"`
+
+	// Containers is the number of containers.
+	Containers int `json:"containers"`
+}
+
+// newComposeDeployedState returns the deployed state of a project with the given containers.
+func newComposeDeployedState(resolvedChecksum string, containers []composeContainer) *composeDeployedState {
+	deployed := &composeDeployedState{
+		ResolvedChecksum: resolvedChecksum,
+		Services:         make(map[string]composeDeployedService),
+	}
+
+	for _, container := range containers {
+		deployedService := deployed.Services[container.Service]
+		deployedService.Containers++
+
+		if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
+			deployedService.ConfigHashes = append(deployedService.ConfigHashes, container.ConfigHash)
+			slices.Sort(deployedService.ConfigHashes)
+		}
+
+		deployed.Services[container.Service] = deployedService
+	}
+
+	return deployed
+}
+
+// composeStateNamespace is the namespace of the deployed states of compose projects (see package state).
+const composeStateNamespace = "docker_compose"
+
+// deployedStateID returns the ID of the deployed state of the project (see package state).
+func deployedStateID(projectName string) string {
+	return composeStateNamespace + "/" + projectName
+}
+
+// loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
+// wasn't deployed by this version of the agent, or its state was removed). A state which can't be decoded is
+// returned as an empty state, so that the project is re-applied.
+func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) {
+	deployed := new(composeDeployedState)
+
+	err := state.ReadState(service.stateDirectory, deployedStateID(c.Name), deployed)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return &composeDeployedState{}, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return deployed, nil
+}
+
+// saveDeployedState records the deployed state of the project.
+func (c Compose) saveDeployedState(service *Service, deployed *composeDeployedState) error {
+	return state.WriteState(service.stateDirectory, deployedStateID(c.Name), deployed)
+}
+
+// recordPendingDeployment records an empty state until the deployment completes, so that a recorded state always
+// means the last deployment succeeded. Usually the previous state would also detect a failed deployment (its
+// checksum or containers no longer match), but not when there is no previous state:
+//   - the containers deployed from the compose file (e.g. by an earlier agent, or partially by the failed deployment)
+//     would be adopted with the new checksum, and the changed configuration would never be applied
+//   - with skip_restart, a project without containers is not seen as drift, and would never be deployed
+func (c Compose) recordPendingDeployment(service *Service) error {
+	return c.saveDeployedState(service, &composeDeployedState{})
+}
+
+// recordDeployedState records the current containers of the project as its deployed state.
+func (c Compose) recordDeployedState(ctx context.Context, service *Service, resolvedChecksum string) error {
+	containers, err := c.listContainers(ctx)
+	if err != nil {
+		return err
+	}
+
+	return c.saveDeployedState(service, newComposeDeployedState(resolvedChecksum, containers))
 }
 
 // Labels set by docker compose on containers it manages (all present since docker compose v2.0.0).
@@ -221,7 +350,7 @@ func (c *composeContainer) UnmarshalJSON(data []byte) error {
 // templates for `docker ps --format`. Template fields differ between versions (e.g. .State requires docker 20.10 and
 // .Label requires podman 5.0), and the JSON output of `docker ps` has all labels in one comma separated string,
 // while label values can contain commas (e.g. composeConfigFiles).
-func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) { //nolint:unused // used by drift detection (#209)
+func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) {
 	listCommand := []string{
 		"docker",
 		"ps",
@@ -268,4 +397,146 @@ func parseComposeContainers(output []byte) ([]composeContainer, error) {
 	}
 
 	return containers, nil
+}
+
+// detectDrift compares the recorded state of the project with the containers present in the system.
+// It returns a human-readable list of differences, which is empty when the project is in the deployed state.
+func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChecksum string) ([]string, error) {
+	containers, err := c.listContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.compareWithRecordedState(service, resolvedChecksum, containers)
+}
+
+// compareWithRecordedState compares the recorded state of the project with the containers, like detectDrift.
+//
+// A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
+// state was removed. Containers deployed from the downloaded compose file are adopted as the deployed state, so
+// that upgrading the agent doesn't re-apply all projects. They are still checked for their state (e.g. stopped).
+// Other projects without a state are applied, except projects without containers with skip_restart (see
+// missingStateDrift). An interrupted deployment always has a recorded (pending) state (see recordPendingDeployment).
+func (c Compose) compareWithRecordedState(
+	service *Service,
+	resolvedChecksum string,
+	containers []composeContainer,
+) ([]string, error) {
+	deployed, err := c.loadDeployedState(service)
+	if err != nil {
+		return nil, err
+	}
+
+	if deployed == nil {
+		if len(containers) == 0 || !c.deployedFromComposeFile(service, containers) {
+			return c.missingStateDrift(containers), nil
+		}
+
+		deployed = newComposeDeployedState(resolvedChecksum, containers)
+		if err := c.saveDeployedState(service, deployed); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.compareState(resolvedChecksum, deployed, containers), nil
+}
+
+// missingStateDrift returns why a project without a recorded state, which isn't adopted, needs to be applied.
+func (c Compose) missingStateDrift(containers []composeContainer) []string {
+	if len(containers) == 0 {
+		// missing containers are not created with SkipRestart, just like stopped containers are not restarted
+		if c.SkipRestart {
+			return []string{}
+		}
+
+		return []string{"project is not deployed"}
+	}
+
+	// the containers were deployed from another compose file (e.g. manually), so they don't match the configuration
+	return []string{"no deployed state is recorded for the project"}
+}
+
+// deployedFromComposeFile returns whether all containers were deployed from the downloaded compose file.
+func (c Compose) deployedFromComposeFile(service *Service, containers []composeContainer) bool {
+	downloadedFile := filepath.Join(c.getProjectDirectory(service), composeFile)
+
+	for _, container := range containers {
+		if container.ConfigFiles != downloadedFile {
+			return false
+		}
+	}
+
+	return true
+}
+
+// compareState returns a human-readable list of differences between the deployed state and the containers.
+func (c Compose) compareState(
+	resolvedChecksum string,
+	deployed *composeDeployedState,
+	containers []composeContainer,
+) []string {
+	drift := make([]string, 0)
+
+	// a pending deployment has no services recorded, so comparing the containers would only list them all
+	if deployed.ResolvedChecksum == "" {
+		return []string{"the last deployment of the project didn't complete"}
+	}
+
+	if deployed.ResolvedChecksum != resolvedChecksum {
+		drift = append(drift, "compose configuration changed since the project was deployed")
+	}
+
+	containerCount := make(map[string]int)
+
+	for _, container := range containers {
+		containerCount[container.Service]++
+
+		if difference := c.compareContainer(deployed, container); difference != "" {
+			drift = append(drift, difference)
+		}
+	}
+
+	// missing containers are not re-created with SkipRestart, just like stopped containers are not restarted
+	if c.SkipRestart {
+		return drift
+	}
+
+	// detects removed containers
+	for _, serviceName := range slices.Sorted(maps.Keys(deployed.Services)) {
+		count, deployedCount := containerCount[serviceName], deployed.Services[serviceName].Containers
+		if count != deployedCount {
+			drift = append(drift, fmt.Sprintf("service %s has %d of %d containers", serviceName, count, deployedCount))
+		}
+	}
+
+	return drift
+}
+
+// compareContainer returns how the container differs from the deployed state, or an empty string if it doesn't.
+func (c Compose) compareContainer(deployed *composeDeployedState, container composeContainer) string {
+	deployedService, ok := deployed.Services[container.Service]
+	if !ok {
+		return fmt.Sprintf("container %s belongs to service %s, which was not deployed", container.Name, container.Service)
+	}
+
+	if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
+		return fmt.Sprintf("container %s of service %s has a different configuration than deployed",
+			container.Name, container.Service)
+	}
+
+	// configuration drift is corrected, but containers are left in the state they are in
+	if c.SkipRestart {
+		return ""
+	}
+
+	switch container.State {
+	case "running", "restarting":
+		return ""
+	case "paused":
+		// Paused containers were paused deliberately (docker pause), so they are left alone. Re-applying the project
+		// wouldn't unpause them either: `up` fails on paused containers, or recreates them with --force-recreate.
+		return ""
+	default:
+		return fmt.Sprintf("container %s is not running (%s)", container.Name, container.status())
+	}
 }

@@ -1,0 +1,11 @@
+---
+services:
+  web:
+    image: nginx:alpine
+    networks:
+      - external
+
+networks:
+  external:
+    name: qbee-test-compose-external
+    external: true
