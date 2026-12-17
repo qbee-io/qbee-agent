@@ -28,6 +28,10 @@
 // Writes and deletes are atomic and durable: after a crash or a power loss, a state has either its previous or its
 // new value. Writes and deletes of states in the same namespace are serialized, also between processes. Reads see
 // either the previous or the new value of a concurrent write.
+//
+// An error from WriteState or DeleteState doesn't always mean that the state is unchanged: if syncing the directory
+// fails after the state file was replaced or removed, the change is visible, but may not survive a power loss.
+// Repeating the write or delete makes it durable.
 package state
 
 import (
@@ -99,7 +103,8 @@ func ReadState(stateDir, stateID string, dst any) error {
 }
 
 // WriteState atomically and durably records src, encoded as JSON, as the state identified by stateID.
-// The state directory is created if it doesn't exist.
+// The state directory is created if it doesn't exist. On error, the state may already have the new value (see
+// the package documentation).
 func WriteState(stateDir, stateID string, src any) error {
 	namespace, name, err := parseID(stateID)
 	if err != nil {
@@ -129,6 +134,7 @@ func WriteState(stateDir, stateID string, src any) error {
 }
 
 // DeleteState durably deletes the state identified by stateID. Deleting a state that doesn't exist isn't an error.
+// On error, the state may already be deleted (see the package documentation).
 func DeleteState(stateDir, stateID string) error {
 	namespace, name, err := parseID(stateID)
 	if err != nil {
