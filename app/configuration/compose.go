@@ -45,11 +45,33 @@ type Compose struct {
 
 	// UseContext defines if build context should be used.
 	UseContext bool `json:"use_context,omitempty"`
+
+	// Recreate defines which containers are recreated when the project is applied:
+	//  - "force" (default): all containers are recreated (docker compose up --force-recreate).
+	//  - "changed": only containers whose configuration or image changed are recreated.
+	Recreate string `json:"recreate,omitempty"`
 }
 
 const composeFile = "compose.yml"
 const composeContext = "context"
 const dockerComposeTimeout = "60"
+
+// Recreate policies accepted by Compose.Recreate.
+const (
+	composeRecreateForce   = "force"
+	composeRecreateChanged = "changed"
+)
+
+// validate checks that the project options are valid.
+func (c Compose) validate() error {
+	switch c.Recreate {
+	case "", composeRecreateForce, composeRecreateChanged:
+		return nil
+	default:
+		return fmt.Errorf("unsupported recreate policy %q (supported: %s, %s)",
+			c.Recreate, composeRecreateForce, composeRecreateChanged)
+	}
+}
 
 // baseCommand returns the docker compose command prefix for the project, using the given compose file
 // (relative to the project directory).
@@ -68,7 +90,7 @@ func (c Compose) baseCommand(service *Service, file string) []string {
 
 // upCommand returns the command which brings the project into the desired state.
 func (c Compose) upCommand(service *Service) []string {
-	return append(c.baseCommand(service, composeFile),
+	cmd := append(c.baseCommand(service, composeFile),
 		"up",
 		"--build",
 		"--remove-orphans",
@@ -76,8 +98,13 @@ func (c Compose) upCommand(service *Service) []string {
 		"--timeout",
 		dockerComposeTimeout,
 		"--timestamps",
-		"--force-recreate",
 	)
+
+	if c.Recreate != composeRecreateChanged {
+		cmd = append(cmd, "--force-recreate")
+	}
+
+	return cmd
 }
 
 // Detecting drift

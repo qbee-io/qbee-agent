@@ -125,6 +125,14 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			continue
 		}
 
+		if err := project.validate(); err != nil {
+			ReportError(ctx, err, "Invalid configuration for compose project %s", project.Name)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
 		if err := project.apply(ctx, service); err != nil && firstErr == nil {
 			firstErr = err
 		}
