@@ -149,5 +149,7 @@ release:
   # when release immutability is enabled.
   draft: true
   replace_existing_draft: true
-  prerelease: true
+  prerelease: false
+  # make_latest is sent only while the release is a draft, which GitHub never
+  # marks as latest. The publish job sets it to latest when it publishes.
   make_latest: false
