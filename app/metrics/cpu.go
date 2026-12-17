@@ -17,16 +17,8 @@
 package metrics
 
 import (
-	"bytes"
-	"context"
 	"fmt"
 	"math"
-	"path/filepath"
-	"strconv"
-	"strings"
-
-	"go.qbee.io/agent/app/inventory/linux"
-	"go.qbee.io/agent/app/utils/files"
 )
 
 // CPUValues contains CPU metrics.
@@ -45,42 +37,6 @@ type CPUValues struct {
 	Idle   float64 `json:"-"`
 	IOWait float64 `json:"iowait"`
 	IRQ    float64 `json:"-"`
-}
-
-// CollectCPU returns CPU metrics.
-func CollectCPU(ctx context.Context) (*CPUValues, error) {
-	filePath := filepath.Join(linux.ProcFS, "stat")
-
-	buf, err := files.Read(ctx, files.KernelVirtualFSReadTimeout, 512, filePath)
-	if err != nil {
-		return nil, fmt.Errorf("error reading %s: %w", filePath, err)
-	}
-
-	// since we are reading limited number of bytes, we need to check that we have newline
-	newline := bytes.IndexByte(buf, '\n')
-	if newline == -1 {
-		newline = len(buf)
-	}
-	firstLine := string(buf[:newline])
-
-	lineFields := strings.Fields(firstLine)
-	fields := []string{"user", "nice", "system", "idle", "iowait", "irq"}
-	fieldValues := make(map[string]uint64)
-
-	for i, field := range fields {
-		if fieldValues[field], err = strconv.ParseUint(lineFields[i+1], 10, 64); err != nil {
-			return nil, fmt.Errorf("error parsing %s field in %s: %w", field, filePath, err)
-		}
-	}
-
-	return &CPUValues{
-		User:   float64(fieldValues["user"]),
-		Nice:   float64(fieldValues["nice"]),
-		System: float64(fieldValues["system"]),
-		Idle:   float64(fieldValues["idle"]),
-		IOWait: float64(fieldValues["iowait"]),
-		IRQ:    float64(fieldValues["irq"]),
-	}, nil
 }
 
 // Delta returns the delta between two CPUValues.

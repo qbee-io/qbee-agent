@@ -25,8 +25,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"syscall"
-	"time"
 )
 
 type cmdCtxKey int
@@ -88,26 +86,6 @@ func RunCommandOutput(command *exec.Cmd) ([]byte, error) {
 		return nil, fmt.Errorf("error running command %v: %w", command.Args, err)
 	}
 	return output, nil
-}
-
-// NewCommand creates a new exec.Cmd with the given context and command.
-func NewCommand(ctx context.Context, cmd []string) *exec.Cmd {
-	command := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
-	command.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid:   true,
-		Pdeathsig: syscall.SIGINT,
-	}
-	command.Dir = "/"
-	command.WaitDelay = 1 * time.Second
-
-	command.Cancel = func() error {
-		if command.Process == nil {
-			return nil
-		}
-		// kill the process group
-		return syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-	}
-	return command
 }
 
 // GenerateServiceCommand generates a service command based on the service name and command

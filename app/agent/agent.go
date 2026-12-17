@@ -97,7 +97,7 @@ func (agent *Agent) Run(ctx context.Context) error {
 
 	// use SIGUSR1 to force processing outside normal schedule
 	updateSignalCh := make(chan os.Signal, 1)
-	signal.Notify(updateSignalCh, syscall.SIGUSR1)
+	notifyUpdateSignal(updateSignalCh)
 
 	// ticker won't trigger the first run immediately, so let's do that ourselves
 	go agent.RunOnce(ctx, FullRun)

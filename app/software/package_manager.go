@@ -40,13 +40,6 @@ const pkgListCacheKey = pkgCacheKeyPrefix + ":list"
 // It is shared by all package managers, as only one package manager is used on a system.
 const pkgArchCacheKey = pkgCacheKeyPrefix + ":arch"
 
-// PackageManagers provides a map of all package managers supported by the agent.
-var PackageManagers = map[PackageManagerType]PackageManager{
-	PackageManagerTypeDebian: new(DebianPackageManager),
-	PackageManagerTypeRpm:    new(RpmPackageManager),
-	PackageManagerTypeOpkg:   new(OpkgPackageManager),
-}
-
 func init() {
 	// set default package manager
 	for _, pkgManager := range PackageManagers {

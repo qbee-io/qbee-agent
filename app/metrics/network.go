@@ -16,17 +16,6 @@
 
 package metrics
 
-import (
-	"context"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"time"
-
-	"go.qbee.io/agent/app/inventory/linux"
-	"go.qbee.io/agent/app/utils/files"
-)
-
 // NetworkValues contains network metrics for an interface.
 //
 // Example payload:
@@ -45,56 +34,6 @@ type NetworkValues struct {
 	RXBytes uint64 `json:"rx_bytes"`
 	// Transferred bytes on a network interface
 	TXBytes uint64 `json:"tx_bytes"`
-}
-
-// CollectNetwork metrics.
-// Note: collected are total values. The agent must report delta,
-// so we need to keep state from the last report and subtract it before delivery.
-func CollectNetwork(ctx context.Context) ([]Metric, error) {
-	path := filepath.Join(linux.ProcFS, "net", "dev")
-
-	metrics := make([]Metric, 0)
-
-	err := files.ForLinesInFile(ctx, files.KernelVirtualFSReadTimeout, path, func(line string) error {
-		fields := strings.Fields(line)
-
-		if !strings.HasSuffix(fields[0], ":") {
-			return nil
-		}
-
-		ifaceName := strings.TrimSuffix(fields[0], ":")
-
-		rxBytes, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil {
-			return err
-		}
-
-		var txBytes uint64
-		if txBytes, err = strconv.ParseUint(fields[9], 10, 64); err != nil {
-			return err
-		}
-
-		metric := Metric{
-			Label:     Network,
-			Timestamp: time.Now().Unix(),
-			ID:        ifaceName,
-			Values: Values{
-				NetworkValues: &NetworkValues{
-					RXBytes: rxBytes,
-					TXBytes: txBytes,
-				},
-			},
-		}
-
-		metrics = append(metrics, metric)
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return metrics, nil
 }
 
 // Delta calculates the delta between two NetworkValues.

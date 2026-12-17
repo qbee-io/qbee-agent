@@ -16,17 +16,6 @@
 
 package metrics
 
-import (
-	"context"
-	"path/filepath"
-	"strings"
-	"syscall"
-	"time"
-
-	"go.qbee.io/agent/app/inventory/linux"
-	"go.qbee.io/agent/app/utils/files"
-)
-
 // FilesystemValues represents filesystem metric values.
 //
 // Example payload:
@@ -38,100 +27,4 @@ import (
 type FilesystemValues struct {
 	Available uint64 `json:"avail"`
 	Use       uint64 `json:"use"`
-}
-
-const fsBlockSize = 1024
-
-// CollectFilesystem returns filesystem metric for each filesystem mounted in read-write mode.
-func CollectFilesystem(ctx context.Context) ([]Metric, error) {
-	mounts, err := getFilesystemMounts(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	metrics := make([]Metric, len(mounts))
-
-	for i, mount := range mounts {
-		var st syscall.Statfs_t
-
-		if err = syscall.Statfs(mount, &st); err != nil {
-			return nil, err
-		}
-
-		size := st.Blocks * uint64(st.Bsize) / fsBlockSize
-		free := st.Bavail * uint64(st.Bsize) / fsBlockSize
-
-		var use uint64
-
-		if size > 0 {
-			use = 100 - (100*free)/size
-		}
-
-		metrics[i] = Metric{
-			Label:     Filesystem,
-			Timestamp: time.Now().Unix(),
-			ID:        mount,
-			Values: Values{
-				FilesystemValues: &FilesystemValues{
-					Available: free,
-					Use:       use,
-				},
-			},
-		}
-	}
-
-	return metrics, nil
-}
-
-// getFilesystemMounts returns a list of block-device mount points.
-func getFilesystemMounts(ctx context.Context) ([]string, error) {
-	supportedFilesystems, err := getSupportedFilesystems(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	path := filepath.Join(linux.ProcFS, "mounts")
-
-	mounts := make([]string, 0)
-
-	err = files.ForLinesInFile(ctx, files.KernelVirtualFSReadTimeout, path, func(line string) error {
-		fields := strings.Fields(line)
-
-		if fields[3] != "rw" && !strings.HasPrefix(fields[3], "rw,") {
-			return nil
-		}
-
-		if supportedFilesystems[fields[2]] {
-			mounts = append(mounts, fields[1])
-		}
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return mounts, nil
-}
-
-// getSupportedFilesystems returns a map of supported block-device filesystems.
-func getSupportedFilesystems(ctx context.Context) (map[string]bool, error) {
-	path := filepath.Join(linux.ProcFS, "filesystems")
-
-	filesystems := make(map[string]bool)
-
-	err := files.ForLinesInFile(ctx, files.KernelVirtualFSReadTimeout, path, func(line string) error {
-		if strings.HasPrefix(line, "nodev") {
-			return nil
-		}
-
-		filesystems[strings.TrimSpace(line)] = true
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return filesystems, nil
 }
