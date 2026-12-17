@@ -122,17 +122,20 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 		return err
 	}
 
+	// Projects are independent, so a failing project (e.g. a missing env_file) doesn't stop the others from being
+	// deployed. Each project reports its own errors, and the first error is returned.
+	var firstErr error
 	for _, project := range projects {
 		if !CheckCondition(ctx, project.PreCondition) {
 			continue
 		}
 
-		if err := project.apply(ctx, service, runningProjects); err != nil {
-			return err
+		if err := project.apply(ctx, service, runningProjects); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 
-	return nil
+	return firstErr
 }
 
 // apply downloads the project's compose file and deploys the project when the file changed or the project needs to
