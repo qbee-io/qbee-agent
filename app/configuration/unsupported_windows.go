@@ -19,10 +19,26 @@
 package configuration
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 )
+
+// Execute is not supported on Windows.
+func (p PasswordBundle) Execute(_ context.Context, _ *Service) error {
+	return fmt.Errorf("password bundle is not supported on Windows: %w", errors.ErrUnsupported)
+}
+
+// getShell returns no shell, as running commands is not implemented on Windows yet.
+func getShell() string {
+	return ""
+}
+
+// RunCommand is not implemented on Windows yet.
+func RunCommand(_ context.Context, _ string) ([]byte, error) {
+	return nil, fmt.Errorf("running commands is not supported on Windows: %w", errors.ErrUnsupported)
+}
 
 // errFileManagerUnsupported is returned by the parts of the file manager which are not implemented on Windows yet.
 var errFileManagerUnsupported = fmt.Errorf("file management is not supported on Windows: %w", errors.ErrUnsupported)
@@ -55,4 +71,9 @@ func diskSpaceAvailable(_ string) (int64, error) {
 // verifyOwnedByAgent is not implemented on Windows yet.
 func verifyOwnedByAgent(_ *os.Root) error {
 	return errFileManagerUnsupported
+}
+
+// runningProcessCommands is not implemented on Windows yet.
+func runningProcessCommands(_ context.Context) (map[string]string, error) {
+	return nil, fmt.Errorf("listing running processes is not supported on Windows: %w", errors.ErrUnsupported)
 }

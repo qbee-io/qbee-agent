@@ -16,15 +16,23 @@
 
 //go:build windows
 
-package metrics
+package agent
 
 import (
-	"context"
 	"errors"
 	"fmt"
+	"os"
 )
 
-// CollectLoadAverage is not available on Windows.
-func CollectLoadAverage(_ context.Context) ([]Metric, error) {
-	return nil, fmt.Errorf("load average metrics are not supported on Windows: %w", errors.ErrUnsupported)
+// notifyUpdateSignal does nothing, as Windows has no counterpart of SIGUSR1.
+func notifyUpdateSignal(_ chan<- os.Signal) {}
+
+// SealSecret is not supported on Windows.
+func (agent *Agent) SealSecret(_ []byte) ([]byte, error) {
+	return nil, fmt.Errorf("TPM is not supported on Windows: %w", errors.ErrUnsupported)
+}
+
+// UnsealSecret is not supported on Windows.
+func (agent *Agent) UnsealSecret(_ []byte) ([]byte, error) {
+	return nil, fmt.Errorf("TPM is not supported on Windows: %w", errors.ErrUnsupported)
 }

@@ -19,9 +19,25 @@
 package inventory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 )
+
+// CollectPortsInventory is not implemented on Windows yet.
+func CollectPortsInventory(_ context.Context) (*Ports, error) {
+	return nil, fmt.Errorf("ports inventory is not supported on Windows: %w", errors.ErrUnsupported)
+}
+
+// CollectProcessesInventory is not implemented on Windows yet.
+func CollectProcessesInventory(_ context.Context) (*Processes, error) {
+	return nil, fmt.Errorf("processes inventory is not supported on Windows: %w", errors.ErrUnsupported)
+}
+
+// CollectSystemInventory is not implemented on Windows yet.
+func CollectSystemInventory(_ context.Context) (*System, error) {
+	return nil, fmt.Errorf("system inventory is not supported on Windows: %w", errors.ErrUnsupported)
+}
 
 // CollectUsersInventory is not implemented on Windows yet.
 func CollectUsersInventory() (*Users, error) {
