@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, YYYY.WW with the week zero padded (for example 2026.07). Empty means the current ISO week, or the next free one."
+        description: "Release tag, YYYY.W without zero padding (for example 2027.7). Empty means the current ISO week, or the next free one."
         type: string
         required: false
         default: ""
@@ -40,12 +40,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Print the tag for ISO year $1 and ISO week $2 (two digits).
+          # Print the tag for ISO year $1 and ISO week $2 (two digits). The week
+          # has no leading zero: the package version drops it, and the install
+          # tests and the installer derive the package name from the tag.
           format_tag() {
-            printf '%s.%s\n' "$1" "$2"
+            printf '%s.%d\n' "$1" "$((10#$2))"
           }
-          tag_regex='^20[0-9]{2}\.(0[1-9]|[1-4][0-9]|5[0-3])$'
-          tag_format='YYYY.WW, for example 2026.07'
+          tag_regex='^20[0-9]{2}\.([1-9]|[1-4][0-9]|5[0-3])$'
+          tag_format='YYYY.W, for example 2027.7'
 
           # Print an error annotation and stop. The message can hold the input,
           # so it is escaped to stay on one line.
