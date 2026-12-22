@@ -553,6 +553,51 @@ func Test_ComposeUpgrade(t *testing.T) {
 	assert.Empty(t, reports)
 }
 
+// Test_ComposeMissingEnvFile verifies that a new project which can't be resolved yet (its env_file is missing) is
+// deployed once the env_file appears, even with skip_restart and without changes to the compose file.
+func Test_ComposeMissingEnvFile(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			r := runner.New(t)
+			useComposeVersion(t, r, version)
+
+			const project = "project-missing-env"
+			defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+			config := newComposeTestConfig(configuration.Compose{
+				Name:        project,
+				File:        "file:///docker-compose/compose-envfile.yml",
+				SkipRestart: true,
+			})
+
+			r.MustExec("rm", "/docker-compose/app.env")
+
+			reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 2)
+			assert.True(t, strings.HasPrefix(reports[1], "[ERR] Cannot resolve compose file for project "+project))
+
+			// errors of docker compose config aren't reported, as they can contain values from env_file
+			r.CreateFileWithPerms("/docker-compose/app.env", []byte("SECRET=\"top-secret\n"), 0644)
+
+			reports, logs := configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 1)
+			assert.True(t, strings.HasPrefix(reports[0], "[ERR] Cannot resolve compose file for project "+project))
+			assert.False(t, strings.Contains(strings.Join(append(reports, logs...), "\n"), "top-secret"))
+
+			r.CreateFileWithPerms("/docker-compose/app.env", []byte("DEBUG=1\n"), 0644)
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Equal(t, reports, []string{
+				"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+				"[INFO] Started compose project " + project,
+			})
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Empty(t, reports)
+		})
+	}
+}
+
 // Test_ComposeIndependentProjects verifies that a failing project doesn't prevent other projects from being deployed.
 func Test_ComposeIndependentProjects(t *testing.T) {
 	r := runner.New(t)
@@ -571,6 +616,52 @@ func Test_ComposeIndependentProjects(t *testing.T) {
 	assert.Length(t, reports, 4)
 	assert.True(t, strings.HasPrefix(reports[1], "[ERR] Cannot resolve compose file for project "+failing))
 	assert.Equal(t, reports[3], "[INFO] Started compose project "+working)
+}
+
+// Test_ComposeFailedDeployment verifies that a deployment which failed in `docker compose up` is retried, even with
+// skip_restart and without changes to the compose file, until it succeeds.
+func Test_ComposeFailedDeployment(t *testing.T) {
+	for _, version := range composeVersions {
+		t.Run(composeVersionName(version), func(t *testing.T) {
+			r := runner.New(t)
+			useComposeVersion(t, r, version)
+
+			const project = "project-failed"
+			const network = "qbee-test-compose-external"
+			defer func() {
+				r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+				_, _ = r.Exec("docker", "network", "rm", network)
+			}()
+
+			config := newComposeTestConfig(configuration.Compose{
+				Name:        project,
+				File:        "file:///docker-compose/compose-external-network.yml",
+				SkipRestart: true,
+			})
+
+			// the external network doesn't exist, so the deployment fails
+			reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 2)
+			assert.HasPrefix(t, reports[1], "[ERR] Cannot start compose project "+project)
+
+			// the deployment is retried, although the compose file didn't change and skip_restart is set
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Length(t, reports, 2)
+			assert.Equal(t, reports[0], "[WARN] Compose project "+project+" is not in the desired state. Re-applying project")
+			assert.HasPrefix(t, reports[1], "[ERR] Cannot start compose project "+project)
+
+			r.MustExec("docker", "network", "create", network)
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Equal(t, reports, []string{
+				"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+				"[INFO] Started compose project " + project,
+			})
+
+			reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+			assert.Empty(t, reports)
+		})
+	}
 }
 
 func Test_ComposeWithParameterizedProject(t *testing.T) {
