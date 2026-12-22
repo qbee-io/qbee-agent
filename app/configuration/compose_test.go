@@ -186,11 +186,19 @@ func Test_Compose_deployedState(t *testing.T) {
 func Test_Compose_compareWithRecordedState(t *testing.T) {
 	const checksum = "sum"
 
+	container := func(name, svc, file, containerState string) composeContainer {
+		return composeContainer{
+			Name: name, Service: svc, ConfigHash: "hash-" + svc, ConfigFiles: file, State: containerState,
+		}
+	}
+
 	tests := []struct {
 		name        string
 		skipRestart bool
-		containers  []composeContainer
-		expected    []string
+		// containers are deployed from the downloaded or another compose file (see file below)
+		containers []func(projectDir string) composeContainer
+		expected   []string
+		adopted    bool
 	}{
 		{
 			name:     "not deployed",
@@ -202,9 +210,40 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			expected:    []string{},
 		},
 		{
-			name: "containers without a recorded state",
-			containers: []composeContainer{
-				{Name: "p-web-1", Service: "web", ConfigHash: "hash-web", State: "running"},
+			name: "deployed from the compose file (earlier agent or removed state)",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
+				func(dir string) composeContainer {
+					return container("p-redis-1", "redis", dir+"/compose.yml", "running")
+				},
+			},
+			expected: []string{},
+			adopted:  true,
+		},
+		{
+			name: "deployed from the compose file with a stopped container",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "exited") },
+			},
+			expected: []string{"container p-web-1 is not running (exited with code 0)"},
+			adopted:  true,
+		},
+		{
+			name: "deployed from another compose file",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer {
+					return container("p-web-1", "web", "/elsewhere/compose.yml", "running")
+				},
+			},
+			expected: []string{"no deployed state is recorded for the project"},
+		},
+		{
+			name: "partially deployed from another compose file",
+			containers: []func(string) composeContainer{
+				func(dir string) composeContainer { return container("p-web-1", "web", dir+"/compose.yml", "running") },
+				func(dir string) composeContainer {
+					return container("p-redis-1", "redis", "/elsewhere/compose.yml", "running")
+				},
 			},
 			expected: []string{"no deployed state is recorded for the project"},
 		},
@@ -215,28 +254,25 @@ func Test_Compose_compareWithRecordedState(t *testing.T) {
 			service := &Service{cacheDirectory: t.TempDir(), stateDirectory: t.TempDir()}
 			c := Compose{Name: "p", SkipRestart: tt.skipRestart}
 
-			drift, err := c.compareWithRecordedState(service, checksum, tt.containers)
+			containers := make([]composeContainer, 0, len(tt.containers))
+			for _, newContainer := range tt.containers {
+				containers = append(containers, newContainer(c.getProjectDirectory(service)))
+			}
+
+			drift, err := c.compareWithRecordedState(service, checksum, containers)
 			assert.NoError(t, err)
 			assert.Equal(t, drift, tt.expected)
 
-			// a project without a recorded state gets one only when it's deployed
 			recorded, err := c.loadDeployedState(service)
 			assert.NoError(t, err)
-			assert.True(t, recorded == nil)
+
+			if tt.adopted {
+				assert.Equal(t, recorded, newComposeDeployedState(checksum, containers))
+			} else {
+				assert.True(t, recorded == nil)
+			}
 		})
 	}
-
-	t.Run("compares with the recorded state", func(t *testing.T) {
-		service := &Service{cacheDirectory: t.TempDir(), stateDirectory: t.TempDir()}
-		c := Compose{Name: "p"}
-		containers := []composeContainer{{Name: "p-web-1", Service: "web", ConfigHash: "hash-web", State: "exited"}}
-
-		assert.NoError(t, c.saveDeployedState(service, newComposeDeployedState(checksum, containers)))
-
-		drift, err := c.compareWithRecordedState(service, checksum, containers)
-		assert.NoError(t, err)
-		assert.Equal(t, drift, []string{"container p-web-1 is not running (exited with code 0)"})
-	})
 }
 
 func Test_Compose_compareState(t *testing.T) {

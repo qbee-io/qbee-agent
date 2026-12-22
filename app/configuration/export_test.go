@@ -31,6 +31,12 @@ func (srv *Service) ResetRebootAfterRun() {
 
 // ExecuteTestConfigInDocker executes provided config inside a docker container and returns reports and logs.
 func ExecuteTestConfigInDocker(r *runner.Runner, config CommittedConfig) ([]string, []string) {
+	return ExecuteTestConfigInDockerWithAgent(r, "qbee-agent", config)
+}
+
+// ExecuteTestConfigInDockerWithAgent is ExecuteTestConfigInDocker with the agent binary at agentPath, e.g. a released
+// agent installed in the test image.
+func ExecuteTestConfigInDockerWithAgent(r *runner.Runner, agentPath string, config CommittedConfig) ([]string, []string) {
 	// if settings bundle is not set, add it to the config to stop the agent from reporting back to the device hub
 	if !slices.Contains(config.Bundles, BundleSettings) {
 		config.Bundles = append(config.Bundles, BundleSettings)
@@ -41,7 +47,7 @@ func ExecuteTestConfigInDocker(r *runner.Runner, config CommittedConfig) ([]stri
 		}
 	}
 
-	cmd := []string{"qbee-agent", "config", "-r", "-f", "/app/config.json"}
+	cmd := []string{agentPath, "config", "-r", "-f", "/app/config.json"}
 
 	r.CreateJSON("/app/config.json", config)
 
@@ -60,7 +66,7 @@ func ExecuteTestConfigInDocker(r *runner.Runner, config CommittedConfig) ([]stri
 		r.CreateFile(filepath.Join(etcDir, "qbee-agent.json"), []byte(`{"elevation_command":["/usr/bin/sudo", "-n"]}`))
 		r.MustExec("chown", "-R", runner.UnprivilegedUser+":"+runner.UnprivilegedUser, etcDir)
 
-		suCmd := "qbee-agent -c " + etcDir + " -s " + r.GetStateDirectory() + " config -r -f /app/config.json"
+		suCmd := agentPath + " -c " + etcDir + " -s " + r.GetStateDirectory() + " config -r -f /app/config.json"
 		cmd = append([]string{"su", "-s", "/bin/sh", runner.UnprivilegedUser, "-c"}, suCmd)
 		r.MustExec("chmod", "644", "/app/config.json")
 	}
