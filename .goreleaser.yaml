@@ -145,11 +145,11 @@ nfpms:
 
 release:
   # The release stays a draft until the publish job of the release workflow,
-  # which runs after the install tests: a published release cannot be changed
-  # when release immutability is enabled.
+  # which runs after the install tests: the files of a published release cannot
+  # be changed when release immutability is enabled.
   draft: true
   replace_existing_draft: true
-  prerelease: false
-  # make_latest is sent only while the release is a draft, which GitHub never
-  # marks as latest. The publish job sets it to latest when it publishes.
+  # The publish job publishes the draft as a pre-release. The workflow never
+  # marks a release as latest: that is done by hand in the GitHub UI.
+  prerelease: true
   make_latest: false
