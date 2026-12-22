@@ -290,6 +290,14 @@ func Test_Compose_compareState(t *testing.T) {
 			expected: []string{"compose configuration changed since the project was deployed"},
 		},
 		{
+			name:     "incomplete deployment",
+			deployed: &composeDeployedState{},
+			containers: []composeContainer{
+				running("p-web-1", "web", "hash-web"),
+			},
+			expected: []string{"the last deployment of the project didn't complete"},
+		},
+		{
 			name:     "container recreated with a different configuration",
 			deployed: deployedState("sum", 1),
 			containers: []composeContainer{

@@ -174,6 +174,7 @@ func canonicalJSON(data []byte) ([]byte, error) {
 // composeDeployedState is the state of a compose project after it was deployed by the agent.
 type composeDeployedState struct {
 	// ResolvedChecksum is the checksum of the resolved configuration the project was deployed with (see resolve).
+	// It's empty while a deployment is in progress, so that a failed deployment is retried.
 	ResolvedChecksum string `json:"resolved_checksum"`
 
 	// Services contains the deployed containers of each service. Services without containers are not included.
@@ -246,6 +247,14 @@ func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, err
 // saveDeployedState records the deployed state of the project.
 func (c Compose) saveDeployedState(service *Service, deployed *composeDeployedState) error {
 	return state.WriteState(service.stateDirectory, deployedStateID(c.Name), deployed)
+}
+
+// recordPendingDeployment records an empty state until the deployment completes, so that a recorded state always
+// means the last deployment succeeded. Usually the previous state would also detect a failed deployment (its
+// checksum or containers no longer match), but not when there is no previous state: with skip_restart, a project
+// without containers is not seen as drift, and would never be deployed.
+func (c Compose) recordPendingDeployment(service *Service) error {
+	return c.saveDeployedState(service, &composeDeployedState{})
 }
 
 // recordDeployedState records the current containers of the project as its deployed state.
@@ -402,6 +411,7 @@ func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChec
 //
 // A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
 // state was removed. It is applied, except a project without containers with skip_restart (see missingStateDrift).
+// An interrupted deployment always has a recorded (pending) state (see recordPendingDeployment).
 func (c Compose) compareWithRecordedState(
 	service *Service,
 	resolvedChecksum string,
@@ -441,6 +451,11 @@ func (c Compose) compareState(
 	containers []composeContainer,
 ) []string {
 	drift := make([]string, 0)
+
+	// a pending deployment has no services recorded, so comparing the containers would only list them all
+	if deployed.ResolvedChecksum == "" {
+		return []string{"the last deployment of the project didn't complete"}
+	}
 
 	if deployed.ResolvedChecksum != resolvedChecksum {
 		drift = append(drift, "compose configuration changed since the project was deployed")
