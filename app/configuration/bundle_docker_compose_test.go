@@ -367,6 +367,9 @@ func testComposeWithClean(t *testing.T, composeVersion string) {
 	}
 	assert.Equal(t, reports, expectedReports)
 
+	statePath := composeStatePath(r, "project-a")
+	r.MustExec("test", "-f", statePath)
+
 	dockerComposeBundle.Clean = true
 	dockerComposeBundle.Projects = []configuration.Compose{}
 
@@ -378,6 +381,27 @@ func testComposeWithClean(t *testing.T, composeVersion string) {
 	exists := strings.Contains(string(output), "project-a")
 
 	assert.False(t, exists)
+
+	// the deployed state is removed with the project
+	_, err := r.Exec("test", "-e", statePath)
+	assert.True(t, err != nil)
+}
+
+// composeStatePath returns the path of the file the deployed state of the project is recorded in (see package state).
+func composeStatePath(r *runner.Runner, project string) string {
+	return r.GetStateDirectory() + "/app_workdir/state/docker_compose/" + project + ".json"
+}
+
+func newComposeTestConfig(projects ...configuration.Compose) configuration.CommittedConfig {
+	dockerComposeBundle := configuration.DockerComposeBundle{Projects: projects}
+	dockerComposeBundle.Enabled = true
+
+	return configuration.CommittedConfig{
+		Bundles: []string{configuration.BundleDockerCompose},
+		BundleData: configuration.BundleData{
+			DockerCompose: &dockerComposeBundle,
+		},
+	}
 }
 
 // legacyComposeVersion is an older docker compose version installed in the test image next to the latest one
@@ -415,22 +439,16 @@ func Test_ComposeIndependentProjects(t *testing.T) {
 	const failing, working = "project-failing", "project-working"
 	defer r.MustExec("docker", "compose", "-p", working, "down", "--remove-orphans", "--volumes", "--timeout", "60")
 
-	dockerComposeBundle := configuration.DockerComposeBundle{
-		Projects: []configuration.Compose{
-			{Name: failing, File: "file:///docker-compose/missing.yml"},
-			{Name: working, File: "file:///docker-compose/compose-nobuild.yml"},
-		},
-	}
-	dockerComposeBundle.Enabled = true
+	config := newComposeTestConfig(
+		configuration.Compose{Name: failing, File: "file:///docker-compose/compose-envfile.yml"},
+		configuration.Compose{Name: working, File: "file:///docker-compose/compose-nobuild.yml"},
+	)
 
-	config := configuration.CommittedConfig{
-		Bundles:    []string{configuration.BundleDockerCompose},
-		BundleData: configuration.BundleData{DockerCompose: &dockerComposeBundle},
-	}
+	r.MustExec("rm", "/docker-compose/app.env")
 
 	reports, _ := configuration.ExecuteTestConfigInDocker(r, config)
 	assert.Length(t, reports, 4)
-	assert.Equal(t, reports[1], "[ERR] Cannot get resources for compose project "+failing)
+	assert.True(t, strings.HasPrefix(reports[1], "[ERR] Cannot resolve compose file for project "+failing))
 	assert.Equal(t, reports[3], "[INFO] Started compose project "+working)
 }
 

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"go.qbee.io/agent/app/utils/assert"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 func Test_parseComposeContainers(t *testing.T) {
@@ -134,6 +135,52 @@ func Test_resolvedChecksum(t *testing.T) {
 	assert.Equal(t, resolvedChecksum(yaml), resolvedChecksum(yaml))
 	assert.NotEqual(t, resolvedChecksum(yaml), resolvedChecksum([]byte("name: p\nservices:\n  web:\n    image: redis\n")))
 	assert.NotEqual(t, resolvedChecksum(yaml), a)
+}
+
+func Test_newComposeDeployedState(t *testing.T) {
+	containers := []composeContainer{
+		{Name: "p-web-1", Service: "web", ConfigHash: "hash-web"},
+		{Name: "p-web-2", Service: "web", ConfigHash: "hash-web"},
+		{Name: "p-redis-2", Service: "redis", ConfigHash: "hash-redis-b"},
+		{Name: "p-redis-1", Service: "redis", ConfigHash: "hash-redis-a"},
+	}
+
+	assert.Equal(t, newComposeDeployedState("sum", containers), &composeDeployedState{
+		ResolvedChecksum: "sum",
+		Services: map[string]composeDeployedService{
+			"web":   {ConfigHashes: []string{"hash-web"}, Containers: 2},
+			"redis": {ConfigHashes: []string{"hash-redis-a", "hash-redis-b"}, Containers: 2},
+		},
+	})
+
+	assert.Equal(t, newComposeDeployedState("sum", nil), &composeDeployedState{
+		ResolvedChecksum: "sum",
+		Services:         map[string]composeDeployedService{},
+	})
+}
+
+func Test_Compose_deployedState(t *testing.T) {
+	service := &Service{cacheDirectory: t.TempDir(), stateDirectory: t.TempDir()}
+	c := Compose{Name: "p"}
+
+	// no state recorded
+	recorded, err := c.loadDeployedState(service)
+	assert.NoError(t, err)
+	assert.True(t, recorded == nil)
+
+	deployed := newComposeDeployedState("sum", []composeContainer{{Name: "p-web-1", Service: "web", ConfigHash: "hash"}})
+	assert.NoError(t, c.saveDeployedState(service, deployed))
+
+	recorded, err = c.loadDeployedState(service)
+	assert.NoError(t, err)
+	assert.Equal(t, recorded, deployed)
+
+	// a state which can't be decoded is loaded as an empty state, so that the project is re-applied
+	assert.NoError(t, state.WriteState(service.stateDirectory, deployedStateID("p"), "garbage"))
+
+	recorded, err = c.loadDeployedState(service)
+	assert.NoError(t, err)
+	assert.Equal(t, recorded, &composeDeployedState{})
 }
 
 func Test_Compose_upCommand(t *testing.T) {

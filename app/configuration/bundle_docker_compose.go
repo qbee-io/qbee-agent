@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"go.qbee.io/agent/app/utils"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 // Example payload:
@@ -163,6 +164,12 @@ func (c Compose) apply(ctx context.Context, service *Service, runningProjects ma
 		return nil
 	}
 
+	resolvedChecksum, err := c.resolve(ctx, service)
+	if err != nil {
+		ReportError(ctx, err, "Cannot resolve compose file for project %s", c.Name)
+		return err
+	}
+
 	output, err := utils.RunCommand(ctx, c.upCommand(service))
 	if err != nil {
 		ReportError(ctx, err, "Cannot start compose project %s", c.Name)
@@ -170,6 +177,11 @@ func (c Compose) apply(ctx context.Context, service *Service, runningProjects ma
 	}
 
 	ReportInfo(ctx, output, "Started compose project %s", c.Name)
+
+	if err := c.recordDeployedState(ctx, service, resolvedChecksum); err != nil {
+		ReportError(ctx, err, "Cannot record state of compose project %s", c.Name)
+		return err
+	}
 
 	return nil
 }
@@ -335,7 +347,7 @@ func (c Compose) needsRestart(project projectStatus) bool {
 	return strings.Contains(project.Status, "exited")
 }
 
-// removeComposeProject removes the project's containers, images and volumes, and its directory.
+// removeComposeProject removes the project's containers, images and volumes, its directory and its deployed state.
 func removeComposeProject(ctx context.Context, service *Service, projectName string) error {
 	dockerComposeStop := []string{
 		"docker",
@@ -355,7 +367,11 @@ func removeComposeProject(ctx context.Context, service *Service, projectName str
 		return err
 	}
 
-	return os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName))
+	if err := os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName)); err != nil {
+		return err
+	}
+
+	return state.DeleteState(service.stateDirectory, deployedStateID(projectName))
 }
 
 // composeProjectDeployed returns whether the project was deployed by the agent (i.e. it has a project directory).
