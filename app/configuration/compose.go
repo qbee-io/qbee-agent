@@ -99,7 +99,8 @@ func (c Compose) upCommand(service *Service) []string {
 // before calculating the label (e.g. references to other services, image volumes, providers, models). Comparing
 // the labels with themselves only relies on a container's labels not changing while the container exists.
 //
-// Projects without a recorded state are applied (see compareWithRecordedState).
+// Projects without a recorded state are handled by compareWithRecordedState: containers deployed from the downloaded
+// compose file (e.g. by earlier versions of the agent) are adopted, other projects are applied.
 //
 // Containers started with `docker compose run` (one-off containers) are not part of the deployed project, and are
 // ignored (see listContainers).
@@ -251,8 +252,10 @@ func (c Compose) saveDeployedState(service *Service, deployed *composeDeployedSt
 
 // recordPendingDeployment records an empty state until the deployment completes, so that a recorded state always
 // means the last deployment succeeded. Usually the previous state would also detect a failed deployment (its
-// checksum or containers no longer match), but not when there is no previous state: with skip_restart, a project
-// without containers is not seen as drift, and would never be deployed.
+// checksum or containers no longer match), but not when there is no previous state:
+//   - the containers deployed from the compose file (e.g. by an earlier agent, or partially by the failed deployment)
+//     would be adopted with the new checksum, and the changed configuration would never be applied
+//   - with skip_restart, a project without containers is not seen as drift, and would never be deployed
 func (c Compose) recordPendingDeployment(service *Service) error {
 	return c.saveDeployedState(service, &composeDeployedState{})
 }
@@ -410,8 +413,10 @@ func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChec
 // compareWithRecordedState compares the recorded state of the project with the containers, like detectDrift.
 //
 // A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
-// state was removed. It is applied, except a project without containers with skip_restart (see missingStateDrift).
-// An interrupted deployment always has a recorded (pending) state (see recordPendingDeployment).
+// state was removed. Containers deployed from the downloaded compose file are adopted as the deployed state, so
+// that upgrading the agent doesn't re-apply all projects. They are still checked for their state (e.g. stopped).
+// Other projects without a state are applied, except projects without containers with skip_restart (see
+// missingStateDrift). An interrupted deployment always has a recorded (pending) state (see recordPendingDeployment).
 func (c Compose) compareWithRecordedState(
 	service *Service,
 	resolvedChecksum string,
@@ -423,13 +428,20 @@ func (c Compose) compareWithRecordedState(
 	}
 
 	if deployed == nil {
-		return c.missingStateDrift(containers), nil
+		if len(containers) == 0 || !c.deployedFromComposeFile(service, containers) {
+			return c.missingStateDrift(containers), nil
+		}
+
+		deployed = newComposeDeployedState(resolvedChecksum, containers)
+		if err := c.saveDeployedState(service, deployed); err != nil {
+			return nil, err
+		}
 	}
 
 	return c.compareState(resolvedChecksum, deployed, containers), nil
 }
 
-// missingStateDrift returns why a project without a recorded state needs to be applied.
+// missingStateDrift returns why a project without a recorded state, which isn't adopted, needs to be applied.
 func (c Compose) missingStateDrift(containers []composeContainer) []string {
 	if len(containers) == 0 {
 		// missing containers are not created with SkipRestart, just like stopped containers are not restarted
@@ -440,8 +452,21 @@ func (c Compose) missingStateDrift(containers []composeContainer) []string {
 		return []string{"project is not deployed"}
 	}
 
-	// the containers weren't deployed by this version of the agent, so they may not match the configuration
+	// the containers were deployed from another compose file (e.g. manually), so they don't match the configuration
 	return []string{"no deployed state is recorded for the project"}
+}
+
+// deployedFromComposeFile returns whether all containers were deployed from the downloaded compose file.
+func (c Compose) deployedFromComposeFile(service *Service, containers []composeContainer) bool {
+	downloadedFile := filepath.Join(c.getProjectDirectory(service), composeFile)
+
+	for _, container := range containers {
+		if container.ConfigFiles != downloadedFile {
+			return false
+		}
+	}
+
+	return true
 }
 
 // compareState returns a human-readable list of differences between the deployed state and the containers.

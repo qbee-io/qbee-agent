@@ -56,6 +56,18 @@ RUN install -d /usr/local/lib/docker-compose/${legacy_compose_version} && \
     "https://github.com/docker/compose/releases/download/v${legacy_compose_version}/docker-compose-linux-$(uname -m)" && \
   chmod 0755 /usr/local/lib/docker-compose/${legacy_compose_version}/docker-compose
 
+# Install a released agent next to the one built here, so that tests can deploy with it before upgrading the agent.
+ARG released_agent_version=2026.49
+RUN set -e; \
+  tarball="qbee-agent_${released_agent_version}_linux_$(dpkg --print-architecture).tar.gz"; \
+  url="https://github.com/qbee-io/qbee-agent/releases/download/${released_agent_version}"; \
+  cd /tmp && \
+  curl -fsSLO "${url}/${tarball}" && \
+  curl -fsSL "${url}/checksums.txt" | grep " ${tarball}\$" | sha256sum -c - && \
+  install -d /usr/local/lib/qbee-agent/${released_agent_version} && \
+  tar -xzf "${tarball}" -C /usr/local/lib/qbee-agent/${released_agent_version} qbee-agent && \
+  rm "${tarball}"
+
 # create empty agent configuration directory
 RUN mkdir /etc/qbee && echo '{}' > /etc/qbee/qbee-agent.json
 
