@@ -163,11 +163,6 @@ func (c Compose) apply(ctx context.Context, service *Service) error {
 
 		ReportWarning(ctx, strings.Join(drift, "\n"),
 			"Compose project %s is not in the desired state. Re-applying project", c.Name)
-
-		if err := c.recordPendingDeployment(service); err != nil {
-			ReportError(ctx, err, "Cannot record state of compose project %s", c.Name)
-			return err
-		}
 	}
 
 	output, err := utils.RunCommand(ctx, c.upCommand(service))
@@ -215,35 +210,18 @@ func (d DockerComposeBundle) ParseVersion(output string) (string, error) {
 	return matches[1], nil
 }
 
-// getResources downloads the compose file and the build context, and returns whether one of them changed.
-//
-// A changed compose file or build context is always deployed. The pending deployment is recorded as soon as one of
-// them was downloaded, as the following steps can fail (e.g. downloading the build context, or a missing env_file
-// when resolving the configuration), and the next run won't see the file as changed (see recordPendingDeployment).
 func (c Compose) getResources(ctx context.Context, service *Service) (bool, error) {
-	composeCreated, err := c.getComposeFile(ctx, service)
+	downloadedComposeFile, err := c.getComposeFile(ctx, service)
 	if err != nil {
 		return false, err
 	}
 
-	if composeCreated {
-		if err := c.recordPendingDeployment(service); err != nil {
-			return false, err
-		}
-	}
-
-	contextCreated, err := c.getContext(ctx, service)
+	downloadedContextFile, err := c.getContext(ctx, service)
 	if err != nil {
 		return false, err
 	}
 
-	if contextCreated && !composeCreated {
-		if err := c.recordPendingDeployment(service); err != nil {
-			return false, err
-		}
-	}
-
-	return composeCreated || contextCreated, nil
+	return downloadedComposeFile || downloadedContextFile, nil
 }
 
 func (c Compose) getComposeFile(ctx context.Context, service *Service) (bool, error) {
