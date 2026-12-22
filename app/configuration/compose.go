@@ -233,11 +233,11 @@ func (c Compose) recordDeployedState(ctx context.Context, service *Service, reso
 
 // Labels set by docker compose on containers it manages (all present since docker compose v2.0.0).
 const (
-	composeProjectLabel    = "com.docker.compose.project"
-	composeServiceLabel    = "com.docker.compose.service"
-	composeConfigHashLabel = "com.docker.compose.config-hash"
-	composeOneOffLabel     = "com.docker.compose.oneoff"
-	composeConfigFiles     = "com.docker.compose.project.config_files"
+	composeProjectLabel     = "com.docker.compose.project"
+	composeServiceLabel     = "com.docker.compose.service"
+	composeConfigHashLabel  = "com.docker.compose.config-hash"
+	composeOneOffLabel      = "com.docker.compose.oneoff"
+	composeConfigFilesLabel = "com.docker.compose.project.config_files"
 
 	// composeJobLabel marks containers of scheduled jobs (docker compose v5.8+). They are labeled as regular (not
 	// one-off) containers of a service named after the job, which isn't a service of the project.
@@ -295,7 +295,7 @@ func (c *composeContainer) UnmarshalJSON(data []byte) error {
 		Name:        strings.TrimPrefix(inspection.Name, "/"),
 		Service:     labels[composeServiceLabel],
 		ConfigHash:  labels[composeConfigHashLabel],
-		ConfigFiles: labels[composeConfigFiles],
+		ConfigFiles: labels[composeConfigFilesLabel],
 		State:       strings.ToLower(inspection.State.Status),
 		ExitCode:    inspection.State.ExitCode,
 		job:         labels[composeJobLabel] != "",
@@ -310,7 +310,7 @@ func (c *composeContainer) UnmarshalJSON(data []byte) error {
 // The containers are read with `docker inspect`, which is plain JSON with the labels as a map, rather than with
 // templates for `docker ps --format`. Template fields differ between versions (e.g. .State requires docker 20.10 and
 // .Label requires podman 5.0), and the JSON output of `docker ps` has all labels in one comma separated string,
-// while label values can contain commas (e.g. composeConfigFiles).
+// while label values can contain commas (e.g. composeConfigFilesLabel).
 func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) {
 	listCommand := []string{
 		"docker",
