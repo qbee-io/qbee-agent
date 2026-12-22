@@ -111,14 +111,8 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 		projects = append(projects, project)
 	}
 
-	runningProjects, err := d.getLocalStatus(ctx)
-	if err != nil {
-		ReportError(ctx, err, "Cannot get list of running compose projects")
-		return err
-	}
-
 	// clean projects first to release resources
-	if err := d.clean(ctx, service, configuredProjects, runningProjects); err != nil {
+	if err := d.clean(ctx, service, configuredProjects); err != nil {
 		ReportError(ctx, err, "Cannot clean up compose projects")
 		return err
 	}
@@ -131,7 +125,7 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 			continue
 		}
 
-		if err := project.apply(ctx, service, runningProjects); err != nil && firstErr == nil {
+		if err := project.apply(ctx, service); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -139,35 +133,36 @@ func (d DockerComposeBundle) Execute(ctx context.Context, service *Service) erro
 	return firstErr
 }
 
-// apply downloads the project's compose file and deploys the project when the file changed or the project needs to
-// be restarted.
-func (c Compose) apply(ctx context.Context, service *Service, runningProjects map[string]projectStatus) error {
+// apply downloads the project's compose file and deploys the project when the file changed or the project has
+// drifted from its deployed state (see detectDrift).
+func (c Compose) apply(ctx context.Context, service *Service) error {
 	created, err := c.getResources(ctx, service)
 	if err != nil {
 		ReportError(ctx, err, "Cannot get resources for compose project %s", c.Name)
 		return err
 	}
 
-	restart := false
-	if runningProject, ok := runningProjects[c.Name]; ok {
-		restart = c.needsRestart(runningProject) && !c.SkipRestart
-	} else {
-		// if project is not running, we should start it
-		restart = !c.SkipRestart
-	}
-
-	if restart && !created {
-		ReportWarning(ctx, nil, "One or more containers in exited state for project %s. Restart scheduled", c.Name)
-	}
-
-	if !created && !restart {
-		return nil
-	}
-
 	resolvedChecksum, err := c.resolve(ctx, service)
 	if err != nil {
 		ReportError(ctx, err, "Cannot resolve compose file for project %s", c.Name)
 		return err
+	}
+
+	// An unchanged compose file is only re-applied when the project has drifted from the deployed state
+	// (e.g. changed env_file, stopped or removed containers).
+	if !created {
+		drift, err := c.detectDrift(ctx, service, resolvedChecksum)
+		if err != nil {
+			ReportError(ctx, err, "Cannot determine state of compose project %s", c.Name)
+			return err
+		}
+
+		if len(drift) == 0 {
+			return nil
+		}
+
+		ReportWarning(ctx, strings.Join(drift, "\n"),
+			"Compose project %s is not in the desired state. Re-applying project", c.Name)
 	}
 
 	output, err := utils.RunCommand(ctx, c.upCommand(service))
@@ -197,12 +192,6 @@ func (d DockerComposeBundle) SecretsList(ctx context.Context) []string {
 	}
 
 	return secrets
-}
-
-// projectStatus is a project that is running in the system.
-type projectStatus struct {
-	Name   string `json:"Name"`
-	Status string `json:"Status"`
 }
 
 // GetMinimumVersion returns the minimum version of docker compose that is supported.
@@ -294,57 +283,55 @@ func (c Compose) getContext(ctx context.Context, service *Service) (bool, error)
 	return true, nil
 }
 
-func (d DockerComposeBundle) getLocalStatus(ctx context.Context) (map[string]projectStatus, error) {
-	projectListingCmd := []string{"docker", "compose", "ls", "--all", "--format", "json"}
-	output, err := utils.RunCommand(ctx, projectListingCmd)
-
+// listComposeProjects returns the names of all compose projects in the system (in any state).
+func listComposeProjects(ctx context.Context) ([]string, error) {
+	output, err := utils.RunCommand(ctx, []string{"docker", "compose", "ls", "--all", "--format", "json"})
 	if err != nil {
-		return nil, fmt.Errorf("cannot get list of running compose projects: %w", err)
+		return nil, fmt.Errorf("cannot get list of compose projects: %w", err)
 	}
 
-	var runningProjects []projectStatus
-	if err := json.Unmarshal(output, &runningProjects); err != nil {
-		return nil, fmt.Errorf("cannot parse list of running compose projects: %w", err)
+	var projects []struct {
+		Name string `json:"Name"`
+	}
+	if err := json.Unmarshal(output, &projects); err != nil {
+		return nil, fmt.Errorf("cannot parse list of compose projects: %w", err)
 	}
 
-	projects := make(map[string]projectStatus)
-	for _, project := range runningProjects {
-		projects[project.Name] = project
+	names := make([]string, 0, len(projects))
+	for _, project := range projects {
+		names = append(names, project.Name)
 	}
 
-	return projects, nil
+	return names, nil
 }
 
-func (d DockerComposeBundle) clean(
-	ctx context.Context,
-	service *Service,
-	configuredProjects map[string]Compose,
-	runningProjects map[string]projectStatus,
-) error {
+// clean removes compose projects deployed by the agent which are no longer configured.
+func (d DockerComposeBundle) clean(ctx context.Context, service *Service, configuredProjects map[string]Compose) error {
 	if !d.Clean {
 		return nil
 	}
 
-	for _, project := range runningProjects {
-		if _, ok := configuredProjects[project.Name]; ok {
+	projectNames, err := listComposeProjects(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, projectName := range projectNames {
+		if _, ok := configuredProjects[projectName]; ok {
 			continue
 		}
 
 		// skip projects not deployed by the agent
-		if !composeProjectDeployed(service, project.Name) {
+		if !composeProjectDeployed(service, projectName) {
 			continue
 		}
 
-		if err := removeComposeProject(ctx, service, project.Name); err != nil {
-			return fmt.Errorf("cannot stop compose project %s: %w", project.Name, err)
+		if err := removeComposeProject(ctx, service, projectName); err != nil {
+			return fmt.Errorf("cannot stop compose project %s: %w", projectName, err)
 		}
 	}
 
 	return nil
-}
-
-func (c Compose) needsRestart(project projectStatus) bool {
-	return strings.Contains(project.Status, "exited")
 }
 
 // removeComposeProject removes the project's deployed state, containers, images and volumes, and its directory.

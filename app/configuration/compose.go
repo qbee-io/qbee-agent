@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -34,7 +35,9 @@ type Compose struct {
 	// PreCondition is a shell command that needs to be true before starting the container.
 	PreCondition string `json:"pre_condition,omitempty"`
 
-	// SkipRestart skips the restart of the container.
+	// SkipRestart skips the restart of containers which are not running (e.g. exited or created)
+	// and the re-creation of missing containers.
+	// Configuration drift (changed or orphaned containers) is still corrected.
 	SkipRestart bool `json:"skip_restart,omitempty"`
 
 	// Parameters are the parameters that can be used in the compose file.
@@ -76,6 +79,30 @@ func (c Compose) upCommand(service *Service) []string {
 		"--force-recreate",
 	)
 }
+
+// Detecting drift
+//
+// After deploying a project, the agent records the state docker compose deployed it in (composeDeployedState, see
+// package state):
+// the checksum of the resolved configuration it was deployed with, and the containers of each service with their
+// config hash labels (com.docker.compose.config-hash). On later runs, the project is re-applied when:
+//   - the resolved configuration changed, e.g. a changed env_file or variable (see resolve)
+//   - a container has a different config hash label, i.e. it was recreated with a different configuration
+//     outside the agent
+//   - a container belongs to a service that wasn't deployed (orphan)
+//   - a service has a different number of containers, e.g. a container was removed (not with skip_restart)
+//   - a container is not running (not with skip_restart)
+//
+// The config hash labels are compared with the labels docker compose set when deploying the project, rather than
+// with `docker compose config --hash`, as that hash can't be reproduced reliably: it ignores env_file on docker
+// compose v2.22.0 - v5.4.x (docker/compose#14001), and docker compose changes the configuration of many services
+// before calculating the label (e.g. references to other services, image volumes, providers, models). Comparing
+// the labels with themselves only relies on a container's labels not changing while the container exists.
+//
+// Projects without a recorded state are applied (see compareWithRecordedState).
+//
+// Containers started with `docker compose run` (one-off containers) are not part of the deployed project, and are
+// ignored (see listContainers).
 
 // resolve returns the checksum of the resolved configuration of the downloaded compose file.
 //
@@ -195,7 +222,7 @@ func deployedStateID(projectName string) string {
 // loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
 // wasn't deployed by this version of the agent, or its state was removed). A state which can't be decoded is
 // returned as an empty state, so that the project is re-applied.
-func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) { //nolint:unused // used by drift detection (#209)
+func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) {
 	deployed := new(composeDeployedState)
 
 	err := state.ReadState(service.stateDirectory, deployedStateID(c.Name), deployed)
@@ -358,4 +385,118 @@ func parseComposeContainers(output []byte) ([]composeContainer, error) {
 	}
 
 	return containers, nil
+}
+
+// detectDrift compares the recorded state of the project with the containers present in the system.
+// It returns a human-readable list of differences, which is empty when the project is in the deployed state.
+func (c Compose) detectDrift(ctx context.Context, service *Service, resolvedChecksum string) ([]string, error) {
+	containers, err := c.listContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.compareWithRecordedState(service, resolvedChecksum, containers)
+}
+
+// compareWithRecordedState compares the recorded state of the project with the containers, like detectDrift.
+//
+// A project without a recorded state is either not deployed, deployed by an earlier version of the agent, or its
+// state was removed. It is applied, except a project without containers with skip_restart (see missingStateDrift).
+func (c Compose) compareWithRecordedState(
+	service *Service,
+	resolvedChecksum string,
+	containers []composeContainer,
+) ([]string, error) {
+	deployed, err := c.loadDeployedState(service)
+	if err != nil {
+		return nil, err
+	}
+
+	if deployed == nil {
+		return c.missingStateDrift(containers), nil
+	}
+
+	return c.compareState(resolvedChecksum, deployed, containers), nil
+}
+
+// missingStateDrift returns why a project without a recorded state needs to be applied.
+func (c Compose) missingStateDrift(containers []composeContainer) []string {
+	if len(containers) == 0 {
+		// missing containers are not created with SkipRestart, just like stopped containers are not restarted
+		if c.SkipRestart {
+			return []string{}
+		}
+
+		return []string{"project is not deployed"}
+	}
+
+	// the containers weren't deployed by this version of the agent, so they may not match the configuration
+	return []string{"no deployed state is recorded for the project"}
+}
+
+// compareState returns a human-readable list of differences between the deployed state and the containers.
+func (c Compose) compareState(
+	resolvedChecksum string,
+	deployed *composeDeployedState,
+	containers []composeContainer,
+) []string {
+	drift := make([]string, 0)
+
+	if deployed.ResolvedChecksum != resolvedChecksum {
+		drift = append(drift, "compose configuration changed since the project was deployed")
+	}
+
+	containerCount := make(map[string]int)
+
+	for _, container := range containers {
+		containerCount[container.Service]++
+
+		if difference := c.compareContainer(deployed, container); difference != "" {
+			drift = append(drift, difference)
+		}
+	}
+
+	// missing containers are not re-created with SkipRestart, just like stopped containers are not restarted
+	if c.SkipRestart {
+		return drift
+	}
+
+	// detects removed containers
+	for _, serviceName := range slices.Sorted(maps.Keys(deployed.Services)) {
+		count, deployedCount := containerCount[serviceName], deployed.Services[serviceName].Containers
+		if count != deployedCount {
+			drift = append(drift, fmt.Sprintf("service %s has %d of %d containers", serviceName, count, deployedCount))
+		}
+	}
+
+	return drift
+}
+
+// compareContainer returns how the container differs from the deployed state, or an empty string if it doesn't.
+func (c Compose) compareContainer(deployed *composeDeployedState, container composeContainer) string {
+	deployedService, ok := deployed.Services[container.Service]
+	if !ok {
+		return fmt.Sprintf("container %s belongs to service %s, which was not deployed", container.Name, container.Service)
+	}
+
+	if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
+		return fmt.Sprintf("container %s of service %s has a different configuration than deployed",
+			container.Name, container.Service)
+	}
+
+	// configuration drift is corrected, but containers are left in the state they are in
+	if c.SkipRestart {
+		return ""
+	}
+
+	switch container.State {
+	case "running", "restarting":
+		return ""
+	case "paused":
+		// Paused containers were paused deliberately (docker pause), so they are left alone. Re-applying the project
+		// wouldn't unpause them either: `up` fails on paused containers, or recreates them with --force-recreate.
+		return ""
+	default:
+		return fmt.Sprintf("container %s is not running (%s)", container.Name, container.status())
+	}
 }
