@@ -370,8 +370,10 @@ func (d DockerComposeBundle) clean(ctx context.Context, service *Service, config
 	return nil
 }
 
-// removeComposeProject removes the project's containers and images, its volumes unless keepVolumes is set,
-// its directory and its deployed state.
+// removeComposeProject removes the project's deployed state, containers and images, its volumes unless keepVolumes
+// is set, and its directory. The state is deleted first: if that fails, the project's containers and directory are
+// left, so the next cleanup finds the project and retries, while a state left behind by a later step would never be
+// deleted.
 func removeComposeProject(ctx context.Context, service *Service, projectName string, keepVolumes bool) error {
 	dockerComposeStop := []string{
 		"docker",
@@ -390,15 +392,15 @@ func removeComposeProject(ctx context.Context, service *Service, projectName str
 		dockerComposeStop = append(dockerComposeStop, "--volumes")
 	}
 
+	if err := state.DeleteState(service.stateDirectory, deployedStateID(projectName)); err != nil {
+		return err
+	}
+
 	if _, err := utils.RunCommand(ctx, dockerComposeStop); err != nil {
 		return err
 	}
 
-	if err := os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName)); err != nil {
-		return err
-	}
-
-	return state.DeleteState(service.stateDirectory, deployedStateID(projectName))
+	return os.RemoveAll(filepath.Join(service.cacheDirectory, DockerComposeDirectory, projectName))
 }
 
 // composeProjectDeployed returns whether the project was deployed by the agent (i.e. it has a project directory).
