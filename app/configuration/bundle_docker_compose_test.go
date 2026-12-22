@@ -792,6 +792,83 @@ func Test_ComposeLegacyContainers(t *testing.T) {
 	}
 }
 
+// releasedAgent is the path of a released agent in the test image (see Dockerfile).
+const releasedAgent = "/usr/local/lib/qbee-agent/2026.49/qbee-agent"
+
+// Test_ComposeAgentUpgrade verifies that projects deployed by a released agent, which doesn't record the deployed
+// state, are not re-applied after upgrading the agent: their containers are adopted as the deployed state.
+func Test_ComposeAgentUpgrade(t *testing.T) {
+	tests := []struct {
+		name string
+		file string
+	}{
+		{
+			name: "without env_file",
+			file: "compose-nobuild.yml",
+		},
+		{
+			name: "with env_file and service references",
+			file: "compose-envfile.yml",
+		},
+	}
+
+	for _, version := range composeVersions {
+		for _, tt := range tests {
+			t.Run(composeVersionName(version)+"/"+tt.name, func(t *testing.T) {
+				r := runner.New(t)
+				useComposeVersion(t, r, version)
+
+				const project = "project-upgrade"
+				defer r.MustExec("docker", "compose", "-p", project, "down", "--remove-orphans", "--volumes", "--timeout", "60")
+
+				config := newComposeTestConfig(configuration.Compose{
+					Name: project,
+					File: "file:///docker-compose/" + tt.file,
+				})
+
+				// containers returns the IDs of the project's containers, which change when they are recreated
+				containers := func() string {
+					return string(r.MustExec("docker", "ps", "--all", "--quiet", "--no-trunc",
+						"--filter", "label=com.docker.compose.project="+project))
+				}
+
+				// deploy with the released agent, which doesn't record a deployed state
+				reports, _ := configuration.ExecuteTestConfigInDockerWithAgent(r, releasedAgent, config)
+				assert.Equal(t, reports, []string{
+					"[INFO] Successfully downloaded file file:///docker-compose/" + tt.file + " to " +
+						r.GetStateDirectory() + "/app_workdir/cache/docker_compose/" + project + "/compose.yml",
+					"[INFO] Started compose project " + project,
+				})
+
+				statePath := composeStatePath(r, project)
+				_, err := r.Exec("test", "-e", statePath)
+				assert.True(t, err != nil)
+
+				deployedContainers := containers()
+
+				// the upgraded agent adopts the containers without re-applying the project, and records their state
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Empty(t, reports)
+				assert.Equal(t, containers(), deployedContainers)
+				r.MustExec("test", "-f", statePath)
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Empty(t, reports)
+				assert.Equal(t, containers(), deployedContainers)
+
+				// drift is detected against the recorded state
+				r.MustExec("docker", "rm", "--force", project+"-redis-1")
+
+				reports, _ = configuration.ExecuteTestConfigInDocker(r, config)
+				assert.Equal(t, reports, []string{
+					"[WARN] Compose project " + project + " is not in the desired state. Re-applying project",
+					"[INFO] Started compose project " + project,
+				})
+			})
+		}
+	}
+}
+
 func Test_ComposeWithParameterizedProject(t *testing.T) {
 	r := runner.New(t)
 
