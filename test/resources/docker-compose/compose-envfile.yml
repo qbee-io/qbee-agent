@@ -1,0 +1,15 @@
+---
+services:
+  web:
+    image: nginx:alpine
+    env_file:
+      - /docker-compose/app.env
+    environment:
+      ESCAPED: "pa$$word"
+    deploy:
+      replicas: 2
+  redis:
+    image: redis:alpine
+  sidecar:
+    image: nginx:alpine
+    network_mode: service:redis

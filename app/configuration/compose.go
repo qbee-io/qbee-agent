@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.qbee.io/agent/app/utils"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 // Compose controls docker compose projects running in the system.
@@ -84,7 +87,7 @@ func (c Compose) upCommand(service *Service) []string {
 //
 // The output of docker compose is not included in errors: it can contain values from env_file (e.g. a value with an
 // unterminated quote is repeated in the error), which may be secrets.
-func (c Compose) resolve(ctx context.Context, service *Service) (string, error) { //nolint:unused // used by drift detection (#209)
+func (c Compose) resolve(ctx context.Context, service *Service) (string, error) {
 	cmd := append(c.baseCommand(service, composeFile), "config", "--format", "json")
 
 	output, err := utils.NewCommand(ctx, cmd).Output()
@@ -139,6 +142,93 @@ func canonicalJSON(data []byte) ([]byte, error) {
 	}
 
 	return bytes.TrimSuffix(canonical.Bytes(), []byte("\n")), nil
+}
+
+// composeDeployedState is the state of a compose project after it was deployed by the agent.
+type composeDeployedState struct {
+	// ResolvedChecksum is the checksum of the resolved configuration the project was deployed with (see resolve).
+	ResolvedChecksum string `json:"resolved_checksum"`
+
+	// Services contains the deployed containers of each service. Services without containers are not included.
+	Services map[string]composeDeployedService `json:"services"`
+}
+
+// composeDeployedService contains the deployed containers of a compose service.
+type composeDeployedService struct {
+	// ConfigHashes contains the distinct config hash labels of the containers (usually one).
+	ConfigHashes []string `json:"config_hashes"`
+
+	// Containers is the number of containers.
+	Containers int `json:"containers"`
+}
+
+// newComposeDeployedState returns the deployed state of a project with the given containers.
+func newComposeDeployedState(resolvedChecksum string, containers []composeContainer) *composeDeployedState {
+	deployed := &composeDeployedState{
+		ResolvedChecksum: resolvedChecksum,
+		Services:         make(map[string]composeDeployedService),
+	}
+
+	for _, container := range containers {
+		deployedService := deployed.Services[container.Service]
+		deployedService.Containers++
+
+		if !slices.Contains(deployedService.ConfigHashes, container.ConfigHash) {
+			deployedService.ConfigHashes = append(deployedService.ConfigHashes, container.ConfigHash)
+			slices.Sort(deployedService.ConfigHashes)
+		}
+
+		deployed.Services[container.Service] = deployedService
+	}
+
+	return deployed
+}
+
+// composeStateNamespace is the namespace of the deployed states of compose projects (see package state).
+const composeStateNamespace = "docker_compose"
+
+// deployedStateID returns the ID of the deployed state of the project (see package state).
+func deployedStateID(projectName string) string {
+	return composeStateNamespace + "/" + projectName
+}
+
+// loadDeployedState returns the recorded state of the project, or nil if no state was recorded (i.e. the project
+// wasn't deployed by this version of the agent, or its state was removed). A state which can't be decoded is
+// returned as an empty state, so that the project is re-applied.
+func (c Compose) loadDeployedState(service *Service) (*composeDeployedState, error) { //nolint:unused // used by drift detection (#209)
+	deployed := new(composeDeployedState)
+
+	err := state.ReadState(service.stateDirectory, deployedStateID(c.Name), deployed)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return &composeDeployedState{}, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return deployed, nil
+}
+
+// saveDeployedState records the deployed state of the project.
+func (c Compose) saveDeployedState(service *Service, deployed *composeDeployedState) error {
+	return state.WriteState(service.stateDirectory, deployedStateID(c.Name), deployed)
+}
+
+// recordDeployedState records the current containers of the project as its deployed state.
+func (c Compose) recordDeployedState(ctx context.Context, service *Service, resolvedChecksum string) error {
+	containers, err := c.listContainers(ctx)
+	if err != nil {
+		return err
+	}
+
+	return c.saveDeployedState(service, newComposeDeployedState(resolvedChecksum, containers))
 }
 
 // Labels set by docker compose on containers it manages (all present since docker compose v2.0.0).
@@ -221,7 +311,7 @@ func (c *composeContainer) UnmarshalJSON(data []byte) error {
 // templates for `docker ps --format`. Template fields differ between versions (e.g. .State requires docker 20.10 and
 // .Label requires podman 5.0), and the JSON output of `docker ps` has all labels in one comma separated string,
 // while label values can contain commas (e.g. composeConfigFilesLabel).
-func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) { //nolint:unused // used by drift detection (#209)
+func (c Compose) listContainers(ctx context.Context) ([]composeContainer, error) {
 	listCommand := []string{
 		"docker",
 		"ps",

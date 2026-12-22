@@ -64,6 +64,9 @@ type Service struct {
 	// userCacheDirectory is a directory where the agent stores its non-root user cache data
 	userCacheDirectory string
 
+	// stateDirectory is a directory where the agent records its own state (see package state)
+	stateDirectory string
+
 	// commitMutex guards currentCommitID and configChangeTime, which are written by configuration execution
 	// and read during check-in.
 	commitMutex sync.RWMutex
@@ -123,6 +126,7 @@ func New(apiClient *api.Client, appDirectory, cacheDirectory string) *Service {
 		api:            apiClient,
 		appDirectory:   appDirectory,
 		cacheDirectory: cacheDirectory,
+		stateDirectory: filepath.Join(appDirectory, StateDirectory),
 		runInterval:    defaultAgentInterval,
 
 		// this will notify the main agent loop about changes to the agent run interval

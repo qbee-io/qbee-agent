@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"go.qbee.io/agent/app/utils"
+	"go.qbee.io/agent/app/utils/state"
 )
 
 // Example payload:
@@ -163,6 +164,12 @@ func (c Compose) apply(ctx context.Context, service *Service, runningProjects ma
 		return nil
 	}
 
+	resolvedChecksum, err := c.resolve(ctx, service)
+	if err != nil {
+		ReportError(ctx, err, "Cannot resolve compose file for project %s", c.Name)
+		return err
+	}
+
 	output, err := utils.RunCommand(ctx, c.upCommand(service))
 	if err != nil {
 		ReportError(ctx, err, "Cannot start compose project %s", c.Name)
@@ -170,6 +177,11 @@ func (c Compose) apply(ctx context.Context, service *Service, runningProjects ma
 	}
 
 	ReportInfo(ctx, output, "Started compose project %s", c.Name)
+
+	if err := c.recordDeployedState(ctx, service, resolvedChecksum); err != nil {
+		ReportError(ctx, err, "Cannot record state of compose project %s", c.Name)
+		return err
+	}
 
 	return nil
 }
@@ -335,7 +347,9 @@ func (c Compose) needsRestart(project projectStatus) bool {
 	return strings.Contains(project.Status, "exited")
 }
 
-// removeComposeProject removes the project's containers, images and volumes, and its directory.
+// removeComposeProject removes the project's deployed state, containers, images and volumes, and its directory.
+// The state is deleted first: if that fails, the project's containers and directory are left, so the next cleanup
+// finds the project and retries, while a state left behind by a later step would never be deleted.
 func removeComposeProject(ctx context.Context, service *Service, projectName string) error {
 	dockerComposeStop := []string{
 		"docker",
@@ -349,6 +363,10 @@ func removeComposeProject(ctx context.Context, service *Service, projectName str
 		"60",
 		"--rmi",
 		"all",
+	}
+
+	if err := state.DeleteState(service.stateDirectory, deployedStateID(projectName)); err != nil {
+		return err
 	}
 
 	if _, err := utils.RunCommand(ctx, dockerComposeStop); err != nil {
