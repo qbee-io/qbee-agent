@@ -28,37 +28,21 @@ jobs:
 
       - name: Pick the tag
         id: tag
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          # The current ISO year and week, for example 2027.7. The week has no
+          # The current ISO year and week, for example 2026.52. The week has no
           # leading zero: the package version drops it, and the install tests
           # and the installer derive the package name from the tag.
-          year_week=$(date -u '+%G %V')
-          week_tag="${year_week% *}.$((10#${year_week#* }))"
+          prefix=$(date -u +'%G.%-V')
 
-          # All tags of the repository, one name per line.
-          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" --jq '.[].ref | ltrimstr("refs/tags/")')
+          # The highest patch number already tagged for this week, empty when
+          # there is none.
+          last=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/${prefix}.*" \
+            | sed 's/.*\.//' | sort -n | tail -1)
 
-          # The patch number is always there: 0 for the first release of the
-          # week, then the highest one already used plus 1.
-          patch=0
-          while IFS= read -r existing; do
-            # An old tag without a patch number (YYYY.W) counts as patch 0.
-            if [[ "$existing" == "$week_tag" ]]; then
-              used=0
-            elif [[ "${existing%.*}" == "$week_tag" && "${existing##*.}" =~ ^[0-9]+$ ]]; then
-              used=$((10#${existing##*.}))
-            else
-              continue
-            fi
-            if ((used >= patch)); then
-              patch=$((used + 1))
-            fi
-          done <<<"$tags"
-          tag="$week_tag.$patch"
+          # 0 for the first release of the week, then the highest one plus 1.
+          tag="${prefix}.$(( ${last:--1} + 1 ))"
 
           echo "Tag: $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
