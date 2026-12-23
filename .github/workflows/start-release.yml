@@ -1,0 +1,81 @@
+# Starts a release by hand: creates the release tag on the newest commit of
+# main and runs the release workflow on that tag.
+name: start release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: start-release
+  cancel-in-progress: false
+
+jobs:
+  start:
+    name: Tag main and start the release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the tag
+      actions: write # start the release workflow
+    steps:
+      - name: Check that the run is on main
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Releases start from main only, this run is on $GITHUB_REF. Choose main in \"Use workflow from\"."
+            exit 1
+          fi
+
+      - name: Pick the tag
+        id: tag
+        run: |
+          set -euo pipefail
+
+          # The current ISO year and week, for example 2026.52. The week has no
+          # leading zero: the package version drops it, and the install tests
+          # and the installer derive the package name from the tag.
+          prefix=$(date -u +'%G.%-V')
+
+          # The highest patch number already tagged for this week, empty when
+          # there is none.
+          last=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/${prefix}.*" \
+            | sed 's/.*\.//' | sort -n | tail -1)
+
+          # 0 for the first release of the week, then the highest one plus 1.
+          tag="${prefix}.$(( ${last:--1} + 1 ))"
+
+          echo "Tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Create the tag and start the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          # The newest commit of main at this moment. GITHUB_SHA is not used:
+          # on a re-run it is still the commit of the first run.
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$sha" > /dev/null
+          {
+            echo "### Release $TAG"
+            echo ""
+            echo "- Tag: \`$TAG\`"
+            echo "- Commit: \`${sha:0:7}\`"
+            echo "- Release runs: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/release.yml"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # A tag created with the workflow token does not start a workflow by
+          # itself, so the release workflow is started explicitly. It runs on the
+          # tag, which keeps the signing identity and the environment rules bound
+          # to the tag.
+          if ! gh workflow run release.yml --ref "$TAG"; then
+            fail_msg="Tag $TAG was created, but the release workflow could not be started. Run the release workflow by hand on tag $TAG."
+            echo "::error::$fail_msg"
+            echo "- $fail_msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "- The release workflow was started on tag \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"

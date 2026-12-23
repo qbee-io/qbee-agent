@@ -2,14 +2,14 @@
 
 ## Supported Versions
 
-We provide Long-Term Support (LTS) for the Qbee agent on a 2-year rolling basis. Releases follow the `YYYY.WW` versioning format (where `YYYY` represents the release year and `WW` represents the calendar week). 
+We provide Long-Term Support (LTS) for the Qbee agent on a 2-year rolling basis. Releases follow the `YYYY.W.P` versioning format (where `YYYY` represents the release year, `W` represents the calendar week without a leading zero, and `P` is the patch number, which starts at 0 each week). 
 
 Any version newer than two years receives backwards-compatible updates and security patches. Versions older than two years are considered End-of-Life (EOL) and receive no further updates.
 
 | Version | Supported |
 | ------- | --------- |
-| `YYYY.WW` (Released within past 2 years) | :white_check_mark: |
-| `YYYY.WW` (Older than 2 years) | :x: |
+| `YYYY.W.P` (Released within past 2 years) | :white_check_mark: |
+| `YYYY.W.P` (Older than 2 years) | :x: |
 
 ## Reporting a Vulnerability
 
